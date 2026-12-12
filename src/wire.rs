@@ -244,12 +244,16 @@ impl HaveMap {
         if count > MAX_LIST_ITEMS {
             return Err(invalid("a map for more chunks than a file can have"));
         }
-        let length = count.div_ceil(8) as usize;
+        let byte_len = count.div_ceil(8);
+        let length = usize::try_from(byte_len).map_err(|_| Error::AllocationFailed {
+            resource: "a map of held chunks",
+            requested: byte_len,
+        })?;
         let mut bits = Vec::new();
         bits.try_reserve_exact(length)
             .map_err(|_| Error::AllocationFailed {
                 resource: "a map of held chunks",
-                requested: length as u64,
+                requested: byte_len,
             })?;
         bits.resize(length, 0);
         Ok(Self { count, bits })

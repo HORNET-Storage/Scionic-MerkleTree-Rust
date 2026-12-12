@@ -1250,9 +1250,15 @@ impl FolderBranch {
             if name_len > MAX_NAME_BYTES {
                 return Err(invalid("a carried name is longer than 255 bytes"));
             }
+            let first_name = reader.take(name_len)?;
+            if !first_name.is_empty() {
+                let name = std::str::from_utf8(first_name)
+                    .map_err(|_| invalid("a carried name is not valid UTF-8"))?;
+                check_name(name)?;
+            }
             carried.push(Carried {
                 node,
-                first_name: reader.take(name_len)?.to_vec(),
+                first_name: first_name.to_vec(),
             });
         }
         reader.finish()?;

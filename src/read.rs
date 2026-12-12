@@ -356,9 +356,15 @@ pub fn write_to_disk_with(
     }
     if top.kind == Kind::File {
         // The place a caller names is the caller's.
-        let out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut open = OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            open.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let out = open
             .open(dest)
             .map_err(|error| io_error("create the file", dest, error))?;
         return fill_file(store, &top, out, dest);

@@ -103,6 +103,13 @@ fn find_changes(store: &dyn Store, old: &Root, new: &Root, most: usize) -> Resul
         let (olds, news) = (old_list.entries(), new_list.entries());
         let (mut left, mut right) = (0, 0);
         let at = |name: &str| format!("{prefix}{name}");
+        let mut push_change = |change: Change| -> Result<()> {
+            if changes.len() >= most {
+                return Err(too_many(most, changes.len() + 1));
+            }
+            changes.push(change);
+            Ok(())
+        };
         loop {
             let order = match (olds.get(left), news.get(right)) {
                 (Some(old), Some(new)) => old.name().as_bytes().cmp(new.name().as_bytes()),
@@ -112,38 +119,38 @@ fn find_changes(store: &dyn Store, old: &Root, new: &Root, most: usize) -> Resul
             };
             match order {
                 Ordering::Less => {
-                    changes.push(Change::Removed {
+                    push_change(Change::Removed {
                         path: at(olds[left].name()),
                         entry: olds[left].clone(),
-                    });
+                    })?;
                     left += 1;
                 }
                 Ordering::Greater => {
-                    changes.push(Change::Added {
+                    push_change(Change::Added {
                         path: at(news[right].name()),
                         entry: news[right].clone(),
-                    });
+                    })?;
                     right += 1;
                 }
                 Ordering::Equal => {
                     let (old, new) = (&olds[left], &news[right]);
                     let path = at(old.name());
                     if old.kind() != new.kind() {
-                        changes.push(Change::Removed {
+                        push_change(Change::Removed {
                             path: path.clone(),
                             entry: old.clone(),
-                        });
-                        changes.push(Change::Added {
+                        })?;
+                        push_change(Change::Added {
                             path,
                             entry: new.clone(),
-                        });
+                        })?;
                     } else if old.kind() == Kind::File {
                         if old != new {
-                            changes.push(Change::Changed {
+                            push_change(Change::Changed {
                                 path,
                                 old: old.clone(),
                                 new: new.clone(),
-                            });
+                            })?;
                         }
                     } else {
                         if old.hash() != new.hash() {
@@ -155,11 +162,11 @@ fn find_changes(store: &dyn Store, old: &Root, new: &Root, most: usize) -> Resul
                             ));
                         }
                         if old.extra() != new.extra() {
-                            changes.push(Change::Changed {
+                            push_change(Change::Changed {
                                 path,
                                 old: old.clone(),
                                 new: new.clone(),
-                            });
+                            })?;
                         }
                     }
                     left += 1;

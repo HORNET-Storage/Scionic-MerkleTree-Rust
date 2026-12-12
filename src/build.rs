@@ -190,7 +190,7 @@ impl<'s> Builder<'s> {
 
     /// The file at `path` on disk.
     pub fn file_at(&mut self, path: &Path) -> Result<Target> {
-        let mut file = File::open(path).map_err(|error| io_error("open", path, error))?;
+        let mut file = open_regular_file(path)?;
         self.file_from(|buffer| {
             read_some(&mut file, buffer).map_err(|error| io_error("read", path, error))
         })
@@ -298,6 +298,35 @@ impl<'s> Builder<'s> {
         self.store.put(Stored::Record, root.as_hash(), &bytes)?;
         Ok(root)
     }
+}
+
+/// Opens `path` without blocking on FIFOs (Unix) and verifies that the opened
+/// descriptor is a regular file, rejecting special files such as FIFOs, sockets,
+/// and device nodes.
+fn open_regular_file(path: &Path) -> Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| io_error("open", path, io::Error::from(err)))?;
+        File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path).map_err(|error| io_error("open", path, error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_error("look at", path, error))?;
+    if !metadata.is_file() {
+        return Err(Error::UnsupportedEntry {
+            path: path.to_path_buf(),
+            what: "a special file",
+        });
+    }
+    Ok(file)
 }
 
 /// Hashes and keeps one chunk, and says what it is. A chunk that the store
@@ -582,6 +611,12 @@ fn build_tree(
     let metadata = fs::metadata(path).map_err(|error| io_error("look at", path, error))?;
     let mut builder = Builder::new(store, chunking).threads(options.workers);
     if !metadata.is_dir() {
+        if !metadata.is_file() {
+            return Err(Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                what: "a special file",
+            });
+        }
         let top = builder.file_at(path)?;
         return builder.finish(top, extra);
     }

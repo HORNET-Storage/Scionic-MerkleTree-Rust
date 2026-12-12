@@ -477,6 +477,40 @@ mod imp {
         Ok(identity(left, false)? == identity(right, false)?)
     }
 
+    /// Resolves the canonical verbatim path of an already-opened directory handle
+    /// so subsequent child accesses do not traverse any symlink or junction on
+    /// `path` or its ancestors.
+    #[allow(unsafe_code)]
+    fn final_path(file: &File) -> io::Result<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
+
+        let handle = file.as_raw_handle();
+        let mut buf = vec![0u16; 260];
+        loop {
+            // SAFETY: `handle` is open for as long as `file` is borrowed, and
+            // `buf` has room for `buf.len()` UTF-16 code units.
+            let len = unsafe {
+                GetFinalPathNameByHandleW(
+                    handle,
+                    buf.as_mut_ptr(),
+                    u32::try_from(buf.len()).unwrap_or(u32::MAX),
+                    VOLUME_NAME_DOS,
+                )
+            };
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let len = len as usize;
+            if len < buf.len() {
+                buf.truncate(len);
+                return Ok(PathBuf::from(OsString::from_wide(&buf)));
+            }
+            buf.resize(len + 1, 0);
+        }
+    }
+
     /// Opens `path` as itself, and says whether it is a plain file with
     /// nothing standing in for it. A link is refused, and so is a folder.
     fn open_as_itself(path: &Path, held: bool) -> Result<(File, bool), Refused> {
@@ -515,8 +549,10 @@ mod imp {
 
         pub(super) fn open(path: &Path) -> io::Result<Self> {
             let exact = exact(path)?;
+            let pinned = pin(&exact, true).map_err(as_io)?;
+            let exact = final_path(&pinned).unwrap_or(exact);
             Ok(Self {
-                _pin: pin(&exact, true).map_err(as_io)?,
+                _pin: pinned,
                 exact,
                 _above: None,
             })
@@ -525,8 +561,10 @@ mod imp {
         pub(super) fn create(path: &Path) -> io::Result<Self> {
             let exact = exact(path)?;
             fs::create_dir(&exact)?;
+            let pinned = pin(&exact, false).map_err(as_io)?;
+            let exact = final_path(&pinned).unwrap_or(exact);
             Ok(Self {
-                _pin: pin(&exact, false).map_err(as_io)?,
+                _pin: pinned,
                 exact,
                 _above: None,
             })

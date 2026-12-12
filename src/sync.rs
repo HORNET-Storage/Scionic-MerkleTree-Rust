@@ -113,7 +113,7 @@ fn most_chunks_in(chunking: Chunking, length: u64) -> u64 {
         Chunking::FastCdcV1 => FASTCDC_MIN_SIZE as u64 + 1,
         Chunking::Fixed(chunk) => u64::from(chunk.get()),
     };
-    length / shortest + 2
+    (length / shortest).saturating_add(2)
 }
 
 /// Something that answers requests: a connection to another machine, or a
