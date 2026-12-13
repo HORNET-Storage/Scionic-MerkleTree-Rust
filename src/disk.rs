@@ -419,8 +419,8 @@ mod imp {
     /// and every volume has it, but ReFS does not promise that its short
     /// number is one file's alone.
     ///
-    /// Neither can be asked of the standard library, so this is the one place
-    /// in the crate with `unsafe` code.
+    /// Neither can be asked of the standard library, so `src/disk.rs` uses
+    /// `unsafe` Win32 calls here and in `final_path`.
     #[allow(unsafe_code)]
     pub(super) fn identity(file: &File, long: bool) -> io::Result<Identity> {
         use std::os::windows::io::AsRawHandle;
