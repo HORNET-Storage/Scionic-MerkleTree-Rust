@@ -16,7 +16,7 @@
 
 use scionic_merkletree::{
     build, export, fetch, import, record_of, verify, BuildOptions, Builder, Chunking, ExtraData,
-    Hash, MemoryStore, Responder, Stored,
+    Hash, HashAlg, MemoryStore, Responder, Stored,
 };
 use std::time::Instant;
 
@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let mut mixed = 0_u8;
     for chunk in &chunks {
-        mixed ^= Hash::of(chunk).as_bytes()[0];
+        mixed ^= Hash::of(HashAlg::Sha256, chunk).as_bytes()[0];
     }
     report("hashed", started, data.len());
 

@@ -1,6 +1,6 @@
 [package]
 name = "scionic-merkletree"
-version = "2.5.6"
+version = "3.0.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Scionic Merkle trees: a folder of files under one root, with identical chunks, files and folders stored once, and any part of it shown and checked without the rest"
@@ -14,6 +14,7 @@ exclude = [".github/"]
 
 [dependencies]
 sha2 = { version = "0.11", default-features = false }
+sha3 = { version = "0.10", default-features = false }
 
 # Threads that are kept from one batch of work to the next. Starting a thread
 # for each batch costs tens of microseconds, and more on Windows, which every

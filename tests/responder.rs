@@ -4,8 +4,8 @@
 mod support;
 
 use scionic_merkletree::{
-    Builder, ChunkRef, Entry, Error, ExtraData, FileList, FolderList, Frame, Hash, MemoryStore,
-    OpenFile, OpenFolder, Refusal, Request, Responder, Result, Store, Stored,
+    Builder, ChunkRef, Entry, Error, ExtraData, FileList, FolderList, Frame, Hash, HashAlg,
+    MemoryStore, OpenFile, OpenFolder, Refusal, Request, Responder, Result, Store, Stored,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -162,9 +162,11 @@ fn a_frame_that_is_filled_again_holds_the_chunk_asked_for_alone() {
     let long = bytes("frame-long", 4_000);
     let short = bytes("frame-short", 10);
     for chunk in [&long, &short] {
-        store.put(Stored::Chunk, &Hash::of(chunk), chunk).unwrap();
+        store
+            .put(Stored::Chunk, &Hash::of(HashAlg::Sha256, chunk), chunk)
+            .unwrap();
     }
-    let ask = |chunk: &[u8]| Request::Chunk(Hash::of(chunk)).encode();
+    let ask = |chunk: &[u8]| Request::Chunk(Hash::of(HashAlg::Sha256, chunk)).encode();
     let responder = Responder::new(&store);
     let mut sent = Vec::new();
     for chunk in [&long, &short, &long, &short] {
@@ -212,46 +214,49 @@ fn a_frame_that_is_filled_again_holds_the_chunk_asked_for_alone() {
 
 #[test]
 fn a_list_read_with_its_tree_is_the_list_read_alone() {
-    for count in [0_usize, 1, 2, 3, 5, 8, 13, 100] {
-        let items: Vec<ChunkRef> = (0..count)
-            .map(|number| ChunkRef::of(&bytes(&format!("chunk-{number}"), 16)).unwrap())
-            .collect();
-        let list = FileList::new(items).unwrap();
-        let open = OpenFile::decode(&list.encode()).unwrap();
-        assert_eq!(open.list(), &list, "{count} chunks");
-        if count > 0 {
-            let end = count.min(3) as u64;
-            assert_eq!(
-                open.open(0, end).unwrap(),
-                OpenFile::new(list.clone()).unwrap().open(0, end).unwrap()
-            );
+    for alg in [HashAlg::Sha256, HashAlg::Sha3_512] {
+        for count in [0_usize, 1, 2, 3, 5, 8, 13, 100] {
+            let items: Vec<ChunkRef> = (0..count)
+                .map(|number| ChunkRef::of(alg, &bytes(&format!("chunk-{number}"), 16)).unwrap())
+                .collect();
+            let list = FileList::new(alg, items).unwrap();
+            let open = OpenFile::decode(alg, &list.encode()).unwrap();
+            assert_eq!(open.list(), &list, "{alg} {count} chunks");
+            if count > 0 {
+                let end = count.min(3) as u64;
+                assert_eq!(
+                    open.open(0, end).unwrap(),
+                    OpenFile::new(list.clone()).unwrap().open(0, end).unwrap()
+                );
+            }
         }
-    }
-    let file = FileList::new(vec![ChunkRef::of(b"some bytes").unwrap()])
-        .unwrap()
-        .target();
-    let entry =
-        |number: usize| Entry::new(format!("name-{number:03}"), file, ExtraData::new()).unwrap();
-    for count in [0_usize, 1, 2, 3, 7, 50] {
-        let list = FolderList::new((0..count).map(entry).collect()).unwrap();
-        let open = OpenFolder::decode(&list.encode()).unwrap();
-        assert_eq!(open.list(), &list, "{count} entries");
-        for name in ["name-000", "name-025", "not-there"] {
-            assert_eq!(
-                open.open_name(name).unwrap(),
-                OpenFolder::new(list.clone())
-                    .unwrap()
-                    .open_name(name)
-                    .unwrap()
-            );
+        let file = FileList::new(alg, vec![ChunkRef::of(alg, b"some bytes").unwrap()])
+            .unwrap()
+            .target();
+        let entry = |number: usize| {
+            Entry::new(format!("name-{number:03}"), file, ExtraData::new()).unwrap()
+        };
+        for count in [0_usize, 1, 2, 3, 7, 50] {
+            let list = FolderList::new(alg, (0..count).map(entry).collect()).unwrap();
+            let open = OpenFolder::decode(alg, &list.encode()).unwrap();
+            assert_eq!(open.list(), &list, "{alg} {count} entries");
+            for name in ["name-000", "name-025", "not-there"] {
+                assert_eq!(
+                    open.open_name(name).unwrap(),
+                    OpenFolder::new(list.clone())
+                        .unwrap()
+                        .open_name(name)
+                        .unwrap()
+                );
+            }
         }
+        // Entries out of order are no list, read either way.
+        // A list's bytes are its entries' bytes, one after another.
+        let mut unsorted = Vec::new();
+        for number in [2, 1] {
+            unsorted.extend(FolderList::new(alg, vec![entry(number)]).unwrap().encode());
+        }
+        assert!(FolderList::decode(alg, &unsorted).is_err());
+        assert!(OpenFolder::decode(alg, &unsorted).is_err());
     }
-    // Entries out of order are no list, read either way.
-    // A list's bytes are its entries' bytes, one after another.
-    let mut unsorted = Vec::new();
-    for number in [2, 1] {
-        unsorted.extend(FolderList::new(vec![entry(number)]).unwrap().encode());
-    }
-    assert!(FolderList::decode(&unsorted).is_err());
-    assert!(OpenFolder::decode(&unsorted).is_err());
 }

@@ -8,7 +8,8 @@
 mod support;
 
 use scionic_merkletree::{
-    build, lookup, write_to_disk, ChunkRef, Error, Hash, MemoryStore, Result, Store, Stored,
+    build, lookup, write_to_disk, ChunkRef, Error, Hash, HashAlg, MemoryStore, Result, Store,
+    Stored,
 };
 use std::fs;
 use std::path::Path;
@@ -100,7 +101,10 @@ fn link_to_file(link: &Path, to: &Path) -> bool {
 
 fn holds_chunk(store: &MemoryStore, bytes: &[u8]) -> bool {
     store
-        .has(Stored::Chunk, &ChunkRef::of(bytes).unwrap().hash)
+        .has(
+            Stored::Chunk,
+            &ChunkRef::of(HashAlg::Sha256, bytes).unwrap().hash,
+        )
         .unwrap()
 }
 
@@ -210,7 +214,10 @@ fn nothing_is_written_through_a_link_that_takes_a_new_folders_place() {
         ("held", (Stored::FolderList, folder.hash)),
         (
             "waiting",
-            (Stored::Chunk, ChunkRef::of(&last).unwrap().hash),
+            (
+                Stored::Chunk,
+                ChunkRef::of(HashAlg::Sha256, &last).unwrap().hash,
+            ),
         ),
     ] {
         let dest = temp.path().join(format!("dest-{moment}"));

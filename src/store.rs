@@ -194,10 +194,14 @@ pub(crate) fn load_record(store: &dyn Store, root: &Root) -> Result<Option<Recor
     let Some(bytes) = store.get(Stored::Record, root.as_hash())? else {
         return Ok(None);
     };
-    if Root::of_record(&bytes) != *root {
+    if Root::of_record(root.alg(), &bytes) != *root {
         return Err(damaged("a stored record", root.as_hash()));
     }
-    Record::decode(&bytes).map(Some)
+    let record = Record::decode(&bytes)?;
+    if record.alg() != root.alg() {
+        return Err(damaged("a stored record", root.as_hash()));
+    }
+    Ok(Some(record))
 }
 
 /// A list read from a store has to hold the bytes its parent gave it.
@@ -220,7 +224,7 @@ pub(crate) fn load_folder(store: &dyn Store, folder: &Target) -> Result<Option<F
         return Ok(None);
     };
     let what = "a stored folder's list";
-    let list = FolderList::decode(&bytes)
+    let list = FolderList::decode(folder.hash.alg(), &bytes)
         .ok()
         .filter(|list| *list.hash() == folder.hash)
         .ok_or_else(|| damaged(what, &folder.hash))?;
@@ -236,7 +240,7 @@ pub(crate) fn load_file(store: &dyn Store, file: &Target) -> Result<Option<FileL
         return Ok(None);
     };
     let what = "a stored file's list";
-    let list = FileList::decode(&bytes)
+    let list = FileList::decode(file.hash.alg(), &bytes)
         .ok()
         .filter(|list| *list.hash() == file.hash)
         .ok_or_else(|| damaged(what, &file.hash))?;
@@ -253,7 +257,7 @@ pub(crate) fn check_chunk(item: &ChunkRef, bytes: &[u8], what: &'static str) -> 
             actual: bytes.len() as u64,
         });
     }
-    if Hash::of(bytes) != item.hash {
+    if Hash::of(item.hash.alg(), bytes) != item.hash {
         return Err(Error::HashMismatch { what });
     }
     Ok(())
@@ -323,7 +327,7 @@ pub(crate) fn lend_chunk(
 /// do not hash to the chunk's hash are damaged. Bytes that do, and are not
 /// as many as the item says, show that the item is wrong.
 fn check_stored_chunk(item: &ChunkRef, bytes: &[u8]) -> Result<()> {
-    if Hash::of(bytes) != item.hash {
+    if Hash::of(item.hash.alg(), bytes) != item.hash {
         return Err(damaged("a stored chunk", &item.hash));
     }
     if bytes.len() as u64 != u64::from(item.length) {
@@ -613,23 +617,29 @@ impl ChunksAhead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::HashAlg;
 
     #[test]
     fn a_store_keeps_each_kind_apart_and_each_thing_once() {
         let store = MemoryStore::new();
-        let hash = Hash::of(b"x");
-        store.put(Stored::Chunk, &hash, b"x").unwrap();
-        store.put(Stored::Chunk, &hash, b"x").unwrap();
-        assert_eq!(store.count(Stored::Chunk), 1);
-        assert_eq!(store.bytes(Stored::Chunk), 1);
-        assert!(store.has(Stored::Chunk, &hash).unwrap());
-        assert!(!store.has(Stored::FileList, &hash).unwrap());
-        assert_eq!(store.size(Stored::Chunk, &hash).unwrap(), Some(1));
-        assert_eq!(store.size(Stored::Record, &hash).unwrap(), None);
-        assert_eq!(&*store.get(Stored::Chunk, &hash).unwrap().unwrap(), b"x");
-        assert_eq!(store.hashes(Stored::Chunk), vec![hash]);
-        store.remove(Stored::Chunk, &hash).unwrap();
-        assert!(store.get(Stored::Chunk, &hash).unwrap().is_none());
+        for alg in [HashAlg::Sha256, HashAlg::Sha3_512] {
+            let hash = Hash::of(alg, b"x");
+            store.put(Stored::Chunk, &hash, b"x").unwrap();
+            store.put(Stored::Chunk, &hash, b"x").unwrap();
+            assert!(store.has(Stored::Chunk, &hash).unwrap());
+            assert!(!store.has(Stored::FileList, &hash).unwrap());
+            assert_eq!(store.size(Stored::Chunk, &hash).unwrap(), Some(1));
+            assert_eq!(store.size(Stored::Record, &hash).unwrap(), None);
+            assert_eq!(&*store.get(Stored::Chunk, &hash).unwrap().unwrap(), b"x");
+        }
+        assert_eq!(store.count(Stored::Chunk), 2);
+        assert_eq!(store.bytes(Stored::Chunk), 2);
+        for alg in [HashAlg::Sha256, HashAlg::Sha3_512] {
+            let hash = Hash::of(alg, b"x");
+            store.remove(Stored::Chunk, &hash).unwrap();
+            assert!(store.get(Stored::Chunk, &hash).unwrap().is_none());
+        }
+        assert_eq!(store.count(Stored::Chunk), 0);
     }
 
     /// A store that says how long a thing is, and counts how often a thing
@@ -675,83 +685,87 @@ mod tests {
         assert!(store.inner.count(Stored::Chunk) > 100);
         assert_eq!(store.read.load(std::sync::atomic::Ordering::Relaxed), 0);
         // And it is still asked rightly.
-        assert!(!store.has(Stored::Chunk, &Hash::of(b"not there")).unwrap());
+        assert!(!store
+            .has(Stored::Chunk, &Hash::sha256(b"not there"))
+            .unwrap());
         assert!(store.has(Stored::FileList, &first.hash).unwrap());
         assert!(!store.has(Stored::FolderList, &first.hash).unwrap());
     }
 
     #[test]
     fn what_is_read_from_a_store_is_checked_before_it_is_used() {
-        let store = MemoryStore::new();
-        let item = ChunkRef::of(b"right").unwrap();
-        // How many times a chunk was handed on.
-        let seen = std::cell::Cell::new(0);
-        let mut count = |_: &[u8]| {
-            seen.set(seen.get() + 1);
-            Ok(())
-        };
-        // A store that holds other bytes under a chunk's hash.
-        store.put(Stored::Chunk, &item.hash, b"wrong").unwrap();
-        assert!(matches!(
-            lend_chunk(&store, &item, &mut count),
-            Err(Error::Corrupt { .. })
-        ));
-        store.remove(Stored::Chunk, &item.hash).unwrap();
-        store.put(Stored::Chunk, &item.hash, b"longer").unwrap();
-        assert!(matches!(
-            lend_chunk(&store, &item, &mut count),
-            Err(Error::Corrupt { .. })
-        ));
-        // The chunk itself, named by an item that gives it another length.
-        store.remove(Stored::Chunk, &item.hash).unwrap();
-        store.put(Stored::Chunk, &item.hash, b"right").unwrap();
-        assert!(matches!(
-            lend_chunk(&store, &ChunkRef { length: 4, ..item }, &mut count),
-            Err(Error::SizeMismatch { .. })
-        ));
-        // Nothing that failed a check was handed on.
-        assert_eq!(seen.get(), 0);
-        assert!(matches!(lend_chunk(&store, &item, &mut count), Ok(true)));
-        assert_eq!(seen.get(), 1);
+        for alg in [HashAlg::Sha256, HashAlg::Sha3_512] {
+            let store = MemoryStore::new();
+            let item = ChunkRef::of(alg, b"right").unwrap();
+            // How many times a chunk was handed on.
+            let seen = std::cell::Cell::new(0);
+            let mut count = |_: &[u8]| {
+                seen.set(seen.get() + 1);
+                Ok(())
+            };
+            // A store that holds other bytes under a chunk's hash.
+            store.put(Stored::Chunk, &item.hash, b"wrong").unwrap();
+            assert!(matches!(
+                lend_chunk(&store, &item, &mut count),
+                Err(Error::Corrupt { .. })
+            ));
+            store.remove(Stored::Chunk, &item.hash).unwrap();
+            store.put(Stored::Chunk, &item.hash, b"longer").unwrap();
+            assert!(matches!(
+                lend_chunk(&store, &item, &mut count),
+                Err(Error::Corrupt { .. })
+            ));
+            // The chunk itself, named by an item that gives it another length.
+            store.remove(Stored::Chunk, &item.hash).unwrap();
+            store.put(Stored::Chunk, &item.hash, b"right").unwrap();
+            assert!(matches!(
+                lend_chunk(&store, &ChunkRef { length: 4, ..item }, &mut count),
+                Err(Error::SizeMismatch { .. })
+            ));
+            // Nothing that failed a check was handed on.
+            assert_eq!(seen.get(), 0);
+            assert!(matches!(lend_chunk(&store, &item, &mut count), Ok(true)));
+            assert_eq!(seen.get(), 1);
 
-        // A list kept under another list's hash.
-        let list = FileList::new(vec![item]).unwrap();
-        let other = FileList::new(vec![item, item]).unwrap();
-        store
-            .put(Stored::FileList, list.hash(), &other.encode())
-            .unwrap();
-        assert!(matches!(
-            load_file(&store, &list.target()),
-            Err(Error::Corrupt { .. })
-        ));
-        // The right list, asked for with another size than it has.
-        store
-            .put(Stored::FileList, other.hash(), &other.encode())
-            .unwrap();
-        let resized = Target {
-            size: other.size() + 1,
-            ..other.target()
-        };
-        assert!(matches!(
-            load_file(&store, &resized),
-            Err(Error::SizeMismatch { .. })
-        ));
-        assert!(load_file(&store, &other.target()).unwrap().is_some());
-        // A file's list is not found as a folder's.
-        let as_folder = Target {
-            kind: Kind::Folder,
-            ..other.target()
-        };
-        assert!(load_folder(&store, &as_folder).unwrap().is_none());
-        assert!(load_file(&store, &as_folder).is_err());
+            // A list kept under another list's hash.
+            let list = FileList::new(alg, vec![item]).unwrap();
+            let other = FileList::new(alg, vec![item, item]).unwrap();
+            store
+                .put(Stored::FileList, list.hash(), &other.encode())
+                .unwrap();
+            assert!(matches!(
+                load_file(&store, &list.target()),
+                Err(Error::Corrupt { .. })
+            ));
+            // The right list, asked for with another size than it has.
+            store
+                .put(Stored::FileList, other.hash(), &other.encode())
+                .unwrap();
+            let resized = Target {
+                size: other.size() + 1,
+                ..other.target()
+            };
+            assert!(matches!(
+                load_file(&store, &resized),
+                Err(Error::SizeMismatch { .. })
+            ));
+            assert!(load_file(&store, &other.target()).unwrap().is_some());
+            // A file's list is not found as a folder's.
+            let as_folder = Target {
+                kind: Kind::Folder,
+                ..other.target()
+            };
+            assert!(load_folder(&store, &as_folder).unwrap().is_none());
+            assert!(load_file(&store, &as_folder).is_err());
 
-        // A record kept under another root.
-        let root = Root::of_record(b"one");
-        store.put(Stored::Record, root.as_hash(), b"two").unwrap();
-        assert!(matches!(
-            load_record(&store, &root),
-            Err(Error::Corrupt { .. })
-        ));
+            // A record kept under another root.
+            let root = Root::of_record(alg, b"one");
+            store.put(Stored::Record, root.as_hash(), b"two").unwrap();
+            assert!(matches!(
+                load_record(&store, &root),
+                Err(Error::Corrupt { .. })
+            ));
+        }
     }
 
     /// A store that lends as it is set to, rightly or not.
@@ -800,7 +814,7 @@ mod tests {
 
     #[test]
     fn a_store_is_held_to_what_lending_promises() {
-        let item = ChunkRef::of(b"right").unwrap();
+        let item = ChunkRef::of(HashAlg::Sha256, b"right").unwrap();
         // What lending a chunk gave, and what was handed on of it.
         let lend = |calls, says, passes_over, kept: &[u8]| {
             let store = Lending {
@@ -851,9 +865,9 @@ mod tests {
         // held would come to all of them.
         let store = MemoryStore::new();
         let long_bytes = vec![7_u8; 1 << 20];
-        let long = ChunkRef::of(&long_bytes).unwrap();
+        let long = ChunkRef::of(HashAlg::Sha256, &long_bytes).unwrap();
         store.put(Stored::Chunk, &long.hash, &long_bytes).unwrap();
-        let short = ChunkRef::of(b"s").unwrap();
+        let short = ChunkRef::of(HashAlg::Sha256, b"s").unwrap();
         store.put(Stored::Chunk, &short.hash, b"s").unwrap();
         let mut ahead = ChunksAhead::with_threads(4);
         for place in 0..64 {

@@ -20,10 +20,9 @@
 use crate::fastcdc::FASTCDC_MIN_SIZE;
 use crate::format::{
     check_name, ChunkRef, Chunking, Entry, FileList, FolderBranch, Kind, OpenFile, OpenFolder,
-    Record, Target, LIST_ITEM_BYTES, MAX_CARRIED_NODES, MAX_ENTRY_BYTES, MAX_FOLDER_DEPTH,
-    MAX_NAME_BYTES, MAX_RECORD_BYTES,
+    Record, Target, MAX_CARRIED_NODES, MAX_FOLDER_DEPTH, MAX_NAME_BYTES, MAX_RECORD_BYTES,
 };
-use crate::hash::{Hash, Root};
+use crate::hash::{Hash, HashAlg, Root};
 use crate::intake::{Arrived, ChunkFrames, Intake, Summary, TakingIn};
 use crate::read::{file_of, folder_of, record_of};
 use crate::store::{check_chunk, damaged, lent, ChunksAhead, Store, Stored};
@@ -65,9 +64,9 @@ const TOO_MUCH: Error = Error::NotWanted {
 };
 
 /// The bytes of a branch's frame that are there whatever it shows: its first
-/// byte, the list's count, the branch's start, how many items it shows, and how
-/// many nodes it carries.
-const BRANCH_FIXED_BYTES: usize = 23;
+/// byte, the hash algorithm byte, the list's count, the branch's start, how
+/// many items it shows, and how many nodes it carries.
+const BRANCH_FIXED_BYTES: usize = 24;
 
 /// How many bytes of requests a [`StreamPeer`] sends ahead of their answers.
 /// It is small on purpose. The other end answers one request before it reads
@@ -89,20 +88,21 @@ fn within(limit: usize, frame: &[u8]) -> Result<()> {
 }
 
 /// The longest frame that shows `entries` entries of a folder.
-fn folder_branch_limit(entries: u64) -> usize {
-    let carried = MAX_CARRIED_NODES * (42 + MAX_NAME_BYTES);
+fn folder_branch_limit(alg: HashAlg, entries: u64) -> usize {
+    let carried = MAX_CARRIED_NODES * (alg.digest_len() + 10 + MAX_NAME_BYTES);
     usize::try_from(entries)
         .unwrap_or(usize::MAX)
-        .saturating_mul(MAX_ENTRY_BYTES)
+        .saturating_mul(alg.max_entry_bytes())
         .saturating_add(BRANCH_FIXED_BYTES + carried)
 }
 
 /// The longest frame that shows `items` items of a file's list.
-fn file_branch_limit(items: u64) -> usize {
+fn file_branch_limit(alg: HashAlg, items: u64) -> usize {
+    let carried = MAX_CARRIED_NODES * (alg.digest_len() + 8);
     usize::try_from(items)
         .unwrap_or(usize::MAX)
-        .saturating_mul(LIST_ITEM_BYTES)
-        .saturating_add(BRANCH_FIXED_BYTES + MAX_CARRIED_NODES * 40)
+        .saturating_mul(alg.list_item_bytes())
+        .saturating_add(BRANCH_FIXED_BYTES + carried)
 }
 
 /// The most chunks that `length` bytes of a file can lie in. All of them but
@@ -289,7 +289,7 @@ impl<'s> Responder<'s> {
         let Some(bytes) = self.store.get(Stored::FileList, file)? else {
             return Ok(None);
         };
-        let list = FileList::decode(&bytes)
+        let list = FileList::decode(file.alg(), &bytes)
             .ok()
             .filter(|list| list.hash() == file)
             .ok_or_else(|| damaged("a stored file's list", file))?;
@@ -312,7 +312,7 @@ impl<'s> Responder<'s> {
                     return Ok(None);
                 };
                 // Read and hashed once, for the list and for its tree.
-                OpenFile::decode(&bytes)
+                OpenFile::decode(file.alg(), &bytes)
                     .ok()
                     .filter(|open| open.list().hash() == file)
                     .ok_or_else(|| damaged("a stored file's list", file))?
@@ -331,7 +331,7 @@ impl<'s> Responder<'s> {
         let Some(bytes) = self.store.get(Stored::FolderList, folder)? else {
             return Ok(None);
         };
-        let open = OpenFolder::decode(&bytes)
+        let open = OpenFolder::decode(folder.alg(), &bytes)
             .ok()
             .filter(|open| open.list().hash() == folder)
             .ok_or_else(|| damaged("a stored folder's list", folder))?;
@@ -413,7 +413,7 @@ impl<'s> Responder<'s> {
                 };
                 let total = open.list().count();
                 if total == 0 {
-                    return on_frame(&folder_branch_frame(&FolderBranch::empty()));
+                    return on_frame(&folder_branch_frame(&FolderBranch::empty(folder.alg())));
                 }
                 if start >= total {
                     return on_frame(&out_of_range);
@@ -628,10 +628,15 @@ impl<'p> Remote<'p> {
     /// Asks the peer for the record of `root`, and checks it.
     pub fn open(peer: &'p mut dyn Peer, root: &Root) -> Result<Self> {
         let frame = ask_one(peer, &Request::Record(*root), MAX_RECORD_BYTES)?;
-        if Root::of_record(&frame) != *root {
+        if Root::of_record(root.alg(), &frame) != *root {
             return Err(Error::HashMismatch { what: "a record" });
         }
         let record = Record::decode(&frame)?;
+        if record.alg() != root.alg() {
+            return Err(invalid(
+                "a record uses another hash algorithm than its root",
+            ));
+        }
         Ok(Self {
             peer,
             root: *root,
@@ -652,13 +657,14 @@ impl<'p> Remote<'p> {
     pub fn entry(&mut self, folder: &Target, name: &str) -> Result<Option<Entry>> {
         check_name(name)?;
         folder.require(Kind::Folder)?;
+        folder.require_alg(self.root.alg())?;
         let frame = ask_one(
             self.peer,
             &Request::FolderName {
                 folder: folder.hash,
                 name: name.to_owned(),
             },
-            folder_branch_limit(1),
+            folder_branch_limit(folder.alg(), 1),
         )?;
         let Frame::FolderBranch(branch) = Frame::decode(&frame)? else {
             return Err(OTHER_KIND);
@@ -695,12 +701,17 @@ impl<'p> Remote<'p> {
     /// time. An empty folder gives none.
     pub fn entries(&mut self, folder: &Target, start: u64, count: u32) -> Result<Entries> {
         folder.require(Kind::Folder)?;
+        folder.require_alg(self.root.alg())?;
         let request = Request::FolderBranch {
             folder: folder.hash,
             start,
             count,
         };
-        let frame = ask_one(self.peer, &request, folder_branch_limit(u64::from(count)))?;
+        let frame = ask_one(
+            self.peer,
+            &request,
+            folder_branch_limit(folder.alg(), u64::from(count)),
+        )?;
         let Frame::FolderBranch(branch) = Frame::decode(&frame)? else {
             return Err(OTHER_KIND);
         };
@@ -734,6 +745,7 @@ impl<'p> Remote<'p> {
         out: &mut dyn Write,
     ) -> Result<()> {
         file.require(Kind::File)?;
+        file.require_alg(self.root.alg())?;
         let end = offset
             .checked_add(length)
             .filter(|end| *end <= file.size)
@@ -746,7 +758,7 @@ impl<'p> Remote<'p> {
                 offset: at,
                 length: end - at,
             };
-            let branch_limit = file_branch_limit(most_chunks_in(chunking, end - at));
+            let branch_limit = file_branch_limit(file.alg(), most_chunks_in(chunking, end - at));
             let frame = ask_one(self.peer, &request, branch_limit)?;
             let Frame::FileBranch(branch) = Frame::decode(&frame)? else {
                 return Err(OTHER_KIND);
@@ -817,6 +829,7 @@ impl<'p> Remote<'p> {
     /// held to what the file's size allows.
     pub fn have(&mut self, file: &Target) -> Result<HaveMap> {
         file.require(Kind::File)?;
+        file.require_alg(self.root.alg())?;
         let chunking = self.record.chunking();
         let most = chunking.count_bounds(file.size).1;
         let limit = usize::try_from(most.div_ceil(8))

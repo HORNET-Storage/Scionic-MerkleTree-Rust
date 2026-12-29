@@ -1,18 +1,23 @@
 //! The format, written a second time and as plainly as it can be.
 //!
-//! Nothing here is shared with the library but SHA-256. Each function is the
-//! rule as `spec/FORMAT.md` states it, with no shortcut: a tree is hashed by
-//! halving, a branch is found by walking. It does two jobs. It says what
-//! the library's hashes have to be, from another hand. And it forges: it
-//! hashes lists that the library refuses to make, such as a folder that is
-//! out of order on purpose, the way an author with code of his own could.
+//! Nothing here is shared with the library but the raw hash functions
+//! (SHA-256 and SHA3-512). Each function is the rule as `spec/FORMAT.md`
+//! states it, with no shortcut: a tree is hashed by halving, a branch is
+//! found by walking. It does two jobs. It says what the library's hashes
+//! have to be, from another hand. And it forges: it hashes lists that the
+//! library refuses to make, such as a folder that is out of order on
+//! purpose, the way an author with code of his own could.
 
-use scionic_merkletree::Hash;
+use scionic_merkletree::{Hash, HashAlg};
 
-pub type H = [u8; 32];
+pub type H = Vec<u8>;
+
+pub fn digest(alg: HashAlg, parts: &[&[u8]]) -> H {
+    Hash::of(alg, &parts.concat()).as_bytes().to_vec()
+}
 
 pub fn sha(parts: &[&[u8]]) -> H {
-    *Hash::of(&parts.concat()).as_bytes()
+    digest(HashAlg::Sha256, parts)
 }
 
 /// One item of a file's list.
@@ -23,9 +28,9 @@ pub struct Item {
 }
 
 impl Item {
-    pub fn of(bytes: &[u8]) -> Self {
+    pub fn of(alg: HashAlg, bytes: &[u8]) -> Self {
         Self {
-            hash: sha(&[bytes]),
+            hash: digest(alg, &[bytes]),
             length: bytes.len() as u32,
         }
     }
@@ -94,29 +99,37 @@ pub type Node = (H, u64);
 /// entry's name.
 #[derive(Clone, Debug)]
 pub struct Leaves {
+    pub alg: HashAlg,
     /// 0x01 for a file's tree, 0x03 for a folder's.
     pub fork_mark: u8,
     pub nodes: Vec<Node>,
     pub names: Vec<Vec<u8>>,
 }
 
-pub fn file_leaves(items: &[Item]) -> Leaves {
+pub fn file_leaves(alg: HashAlg, items: &[Item]) -> Leaves {
     Leaves {
+        alg,
         fork_mark: 0x01,
         nodes: items
             .iter()
-            .map(|item| (sha(&[&[0x00], &item.bytes()]), u64::from(item.length)))
+            .map(|item| {
+                (
+                    digest(alg, &[&[0x00], &item.bytes()]),
+                    u64::from(item.length),
+                )
+            })
             .collect(),
         names: Vec::new(),
     }
 }
 
-pub fn folder_leaves(entries: &[Entry]) -> Leaves {
+pub fn folder_leaves(alg: HashAlg, entries: &[Entry]) -> Leaves {
     Leaves {
+        alg,
         fork_mark: 0x03,
         nodes: entries
             .iter()
-            .map(|entry| (sha(&[&[0x02], &entry.bytes()]), entry.size))
+            .map(|entry| (digest(alg, &[&[0x02], &entry.bytes()]), entry.size))
             .collect(),
         names: entries.iter().map(|entry| entry.name.clone()).collect(),
     }
@@ -143,25 +156,26 @@ impl Leaves {
     /// The node over the `width` items from `offset`, by the rule.
     pub fn node(&self, offset: usize, width: usize) -> Node {
         if width == 1 {
-            return self.nodes[offset];
+            return self.nodes[offset].clone();
         }
         let half = left_half(width);
         let left = self.node(offset, half);
         let right = self.node(offset + half, width - half);
         fork(
+            self.alg,
             self.fork_mark,
-            left,
+            &left,
             half as u64,
-            right,
+            &right,
             (width - half) as u64,
             self.first_name(offset + half),
         )
     }
 
-    /// The node on top of the list. An empty list has 32 zero bytes.
+    /// The node on top of the list. An empty list has `alg.digest_len()` zero bytes.
     pub fn top(&self) -> Node {
         if self.nodes.is_empty() {
-            ([0; 32], 0)
+            (vec![0; self.alg.digest_len()], 0)
         } else {
             self.node(0, self.nodes.len())
         }
@@ -201,48 +215,58 @@ impl Leaves {
 }
 
 pub fn fork(
+    alg: HashAlg,
     mark: u8,
-    left: Node,
+    left: &Node,
     left_items: u64,
-    right: Node,
+    right: &Node,
     right_items: u64,
     name: &[u8],
 ) -> Node {
-    let hash = sha(&[
-        &[mark],
-        &left.0,
-        &left.1.to_be_bytes(),
-        &left_items.to_be_bytes(),
-        &right.0,
-        &right.1.to_be_bytes(),
-        &right_items.to_be_bytes(),
-        if mark == 0x03 { name } else { &[] },
-    ]);
+    let hash = digest(
+        alg,
+        &[
+            &[mark],
+            &left.0,
+            &left.1.to_be_bytes(),
+            &left_items.to_be_bytes(),
+            &right.0,
+            &right.1.to_be_bytes(),
+            &right_items.to_be_bytes(),
+            if mark == 0x03 { name } else { &[] },
+        ],
+    );
     (hash, left.1 + right.1)
 }
 
 /// A file's hash and size, from its list.
-pub fn file_hash(items: &[Item]) -> Node {
-    let top = file_leaves(items).top();
-    let hash = sha(&[
-        &[0x10],
-        &(items.len() as u64).to_be_bytes(),
-        &top.1.to_be_bytes(),
-        &top.0,
-    ]);
+pub fn file_hash(alg: HashAlg, items: &[Item]) -> Node {
+    let top = file_leaves(alg, items).top();
+    let hash = digest(
+        alg,
+        &[
+            &[0x10],
+            &(items.len() as u64).to_be_bytes(),
+            &top.1.to_be_bytes(),
+            &top.0,
+        ],
+    );
     (hash, top.1)
 }
 
 /// A folder's hash and size, from its list as it is given: nothing is
 /// sorted, and nothing is checked.
-pub fn folder_hash(entries: &[Entry]) -> Node {
-    let top = folder_leaves(entries).top();
-    let hash = sha(&[
-        &[0x11],
-        &(entries.len() as u64).to_be_bytes(),
-        &top.1.to_be_bytes(),
-        &top.0,
-    ]);
+pub fn folder_hash(alg: HashAlg, entries: &[Entry]) -> Node {
+    let top = folder_leaves(alg, entries).top();
+    let hash = digest(
+        alg,
+        &[
+            &[0x11],
+            &(entries.len() as u64).to_be_bytes(),
+            &top.1.to_be_bytes(),
+            &top.0,
+        ],
+    );
     (hash, top.1)
 }
 
@@ -254,15 +278,16 @@ pub fn folder_list_bytes(entries: &[Entry]) -> Vec<u8> {
     entries.iter().flat_map(Entry::bytes).collect()
 }
 
-/// A record's bytes. Its hash is the root.
+/// A record's bytes. Its hash under `alg` is the root.
 pub fn record_bytes(
+    alg: HashAlg,
     kind: u8,
     size: u64,
-    hash: &H,
+    hash: &[u8],
     totals: (u64, u64, u64),
     extra: &[(Vec<u8>, Vec<u8>)],
 ) -> Vec<u8> {
-    let mut out = vec![0x20, kind];
+    let mut out = vec![0x20, alg.code(), kind];
     out.extend_from_slice(&size.to_be_bytes());
     out.extend_from_slice(hash);
     out.extend_from_slice(&totals.0.to_be_bytes());
@@ -278,20 +303,25 @@ pub fn chunking_tag(tag: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 /// The frame that shows items `start` up to `end` of a file's list.
-pub fn file_branch_frame(items: &[Item], start: usize, end: usize) -> Vec<u8> {
-    file_branch_frame_as(items.len() as u64, start as u64, &items[start..end], &{
-        file_leaves(items).carried(start, end)
-    })
+pub fn file_branch_frame(alg: HashAlg, items: &[Item], start: usize, end: usize) -> Vec<u8> {
+    file_branch_frame_as(
+        alg,
+        items.len() as u64,
+        start as u64,
+        &items[start..end],
+        &file_leaves(alg, items).carried(start, end),
+    )
 }
 
 /// A file-branch frame from its parts, whatever they say.
 pub fn file_branch_frame_as(
+    alg: HashAlg,
     count: u64,
     start: u64,
     shown: &[Item],
     carried: &[(Node, Vec<u8>)],
 ) -> Vec<u8> {
-    let mut out = vec![0x23];
+    let mut out = vec![0x23, alg.code()];
     out.extend_from_slice(&count.to_be_bytes());
     out.extend_from_slice(&start.to_be_bytes());
     out.extend_from_slice(&(shown.len() as u32).to_be_bytes());
@@ -305,23 +335,25 @@ pub fn file_branch_frame_as(
 }
 
 /// The frame that shows entries `start` up to `end` of a folder's list.
-pub fn folder_branch_frame(entries: &[Entry], start: usize, end: usize) -> Vec<u8> {
+pub fn folder_branch_frame(alg: HashAlg, entries: &[Entry], start: usize, end: usize) -> Vec<u8> {
     folder_branch_frame_as(
+        alg,
         entries.len() as u64,
         start as u64,
         &entries[start..end],
-        &folder_leaves(entries).carried(start, end),
+        &folder_leaves(alg, entries).carried(start, end),
     )
 }
 
 /// A folder-branch frame from its parts, whatever they say.
 pub fn folder_branch_frame_as(
+    alg: HashAlg,
     count: u64,
     start: u64,
     shown: &[Entry],
     carried: &[(Node, Vec<u8>)],
 ) -> Vec<u8> {
-    let mut out = vec![0x24];
+    let mut out = vec![0x24, alg.code()];
     out.extend_from_slice(&count.to_be_bytes());
     out.extend_from_slice(&start.to_be_bytes());
     out.extend_from_slice(&(shown.len() as u32).to_be_bytes());

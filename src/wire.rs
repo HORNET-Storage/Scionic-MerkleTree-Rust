@@ -14,7 +14,7 @@
 use crate::format::{
     check_name, FileBranch, FolderBranch, Reader, MAX_CHUNK_BYTES, MAX_NAME_BYTES, RECORD_MARK,
 };
-use crate::hash::{Hash, Root};
+use crate::hash::{Hash, Root, MAX_DIGEST_BYTES};
 use crate::tree::MAX_LIST_ITEMS;
 use crate::{Error, Result};
 use std::io::{ErrorKind, Read, Write};
@@ -48,12 +48,12 @@ const ASK_CHUNK: u8 = 0x38;
 const ASK_HAVE: u8 = 0x39;
 
 /// What starts a bundle: a tree written out as one stream of frames.
-pub const BUNDLE_MAGIC: [u8; 8] = *b"SCIONIC\x01";
+pub const BUNDLE_MAGIC: [u8; 8] = *b"SCIONIC\x02";
 
 /// The most bytes a request may take. The longest one asks for a name in a
-/// folder: its first byte, the folder's hash, and the longest name with its
-/// length.
-pub const MAX_REQUEST_BYTES: usize = 35 + MAX_NAME_BYTES;
+/// folder: its first byte, the hash algorithm byte, the longest hash (64
+/// bytes), and the longest name with its length.
+pub const MAX_REQUEST_BYTES: usize = 1 + 1 + MAX_DIGEST_BYTES + 2 + MAX_NAME_BYTES;
 
 /// The most bytes that are set aside for a frame before they have come. A
 /// stream that claims a long frame and then sends nothing costs its reader
@@ -101,16 +101,16 @@ pub enum Request {
 
 impl Request {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(49);
+        let mut out = Vec::with_capacity(82);
         let ranged = |out: &mut Vec<u8>, tag: u8, hash: &Hash, start: u64, count: u32| {
             out.push(tag);
-            out.extend_from_slice(hash.as_bytes());
+            hash.encode_tagged(out);
             out.extend_from_slice(&start.to_be_bytes());
             out.extend_from_slice(&count.to_be_bytes());
         };
         let one = |out: &mut Vec<u8>, tag: u8, hash: &Hash| {
             out.push(tag);
-            out.extend_from_slice(hash.as_bytes());
+            hash.encode_tagged(out);
         };
         match self {
             Self::Record(root) => one(&mut out, ASK_RECORD, root.as_hash()),
@@ -152,7 +152,7 @@ impl Request {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut reader = Reader::new(bytes, "a request");
         let tag = reader.u8()?;
-        let hash = reader.hash()?;
+        let hash = reader.tagged_hash()?;
         let request = match tag {
             ASK_RECORD => Self::Record(Root::from_hash(hash)),
             ASK_FOLDER => Self::Folder(hash),
@@ -551,9 +551,10 @@ pub fn read_frame(input: &mut dyn Read, limit: usize) -> Result<Option<Vec<u8>>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::HashAlg;
 
-    fn every_request() -> Vec<Request> {
-        let hash = Hash::of(b"x");
+    fn every_request(alg: HashAlg) -> Vec<Request> {
+        let hash = Hash::of(alg, b"x");
         vec![
             Request::Record(Root::from_hash(hash)),
             Request::Folder(hash),
@@ -589,66 +590,74 @@ mod tests {
 
     #[test]
     fn every_request_reads_back_and_is_read_in_one_way_only() {
-        for request in every_request() {
-            let bytes = request.encode();
-            assert_eq!(Request::decode(&bytes).unwrap(), request);
-            for cut in 0..bytes.len() {
-                assert!(
-                    Request::decode(&bytes[..cut]).is_err(),
-                    "{request:?} cut at {cut}"
-                );
+        for alg in [HashAlg::Sha256, HashAlg::Sha3_512] {
+            for request in every_request(alg) {
+                let bytes = request.encode();
+                assert_eq!(Request::decode(&bytes).unwrap(), request);
+                for cut in 0..bytes.len() {
+                    assert!(
+                        Request::decode(&bytes[..cut]).is_err(),
+                        "{alg} {request:?} cut at {cut}"
+                    );
+                }
+                assert!(Request::decode(&[bytes.clone(), vec![0]].concat()).is_err());
             }
-            assert!(Request::decode(&[bytes.clone(), vec![0]].concat()).is_err());
+            let mut tags: Vec<u8> = every_request(alg)
+                .iter()
+                .map(|request| request.encode()[0])
+                .collect();
+            tags.dedup();
+            assert_eq!(tags, (0x30..=0x39).collect::<Vec<u8>>());
+            // "Chunks 100 to 200 of this file" is 14 + digest_len bytes (46 for SHA-256, 78 for SHA3-512).
+            assert_eq!(every_request(alg)[7].encode().len(), 14 + alg.digest_len());
         }
-        let mut tags: Vec<u8> = every_request()
-            .iter()
-            .map(|request| request.encode()[0])
-            .collect();
-        tags.dedup();
-        assert_eq!(tags, (0x30..=0x39).collect::<Vec<u8>>());
-        // "Chunks 100 to 200 of this file" is 45 bytes, whatever the file.
-        assert_eq!(every_request()[7].encode().len(), 45);
     }
 
     #[test]
     fn a_request_for_nothing_or_for_a_name_no_folder_holds_is_refused() {
-        let hash = Hash::of(b"x");
-        let ranged = |tag: u8, start: u64, count: u32| {
-            let mut bytes = vec![tag];
-            bytes.extend_from_slice(hash.as_bytes());
-            bytes.extend_from_slice(&start.to_be_bytes());
-            bytes.extend_from_slice(&count.to_be_bytes());
-            Request::decode(&bytes)
-        };
-        for tag in [0x32, 0x35, 0x37] {
-            assert!(ranged(tag, 0, 1).is_ok());
-            assert!(ranged(tag, 0, 0).is_err());
-            assert!(ranged(tag, MAX_LIST_ITEMS, 1).is_err());
+        for alg in [HashAlg::Sha256, HashAlg::Sha3_512] {
+            let hash = Hash::of(alg, b"x");
+            let ranged = |tag: u8, start: u64, count: u32| {
+                let mut bytes = vec![tag];
+                hash.encode_tagged(&mut bytes);
+                bytes.extend_from_slice(&start.to_be_bytes());
+                bytes.extend_from_slice(&count.to_be_bytes());
+                Request::decode(&bytes)
+            };
+            for tag in [0x32, 0x35, 0x37] {
+                assert!(ranged(tag, 0, 1).is_ok());
+                assert!(ranged(tag, 0, 0).is_err());
+                assert!(ranged(tag, MAX_LIST_ITEMS, 1).is_err());
+            }
+            let named = |name: &[u8]| {
+                let mut bytes = vec![0x33];
+                hash.encode_tagged(&mut bytes);
+                bytes.extend_from_slice(&(name.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(name);
+                Request::decode(&bytes)
+            };
+            assert!(named(b"a").is_ok());
+            for name in [&b""[..], b".", b"..", b"a/b", b"a\0", &[0xff]] {
+                assert!(named(name).is_err(), "{name:?}");
+            }
+            let stretch = |offset: u64, length: u64| {
+                let mut bytes = vec![0x36];
+                hash.encode_tagged(&mut bytes);
+                bytes.extend_from_slice(&offset.to_be_bytes());
+                bytes.extend_from_slice(&length.to_be_bytes());
+                Request::decode(&bytes)
+            };
+            assert!(stretch(0, 1).is_ok());
+            assert!(stretch(0, 0).is_err());
+            assert!(stretch(u64::MAX, 1).is_err());
+            let mut unknown = vec![0x3a];
+            hash.encode_tagged(&mut unknown);
+            assert!(Request::decode(&unknown).is_err());
+            // Unknown hash algorithm byte in a request is refused.
+            let mut bad_alg = vec![0x30, 0x1e];
+            bad_alg.extend_from_slice(&[0; 32]);
+            assert!(Request::decode(&bad_alg).is_err());
         }
-        let named = |name: &[u8]| {
-            let mut bytes = vec![0x33];
-            bytes.extend_from_slice(hash.as_bytes());
-            bytes.extend_from_slice(&(name.len() as u16).to_be_bytes());
-            bytes.extend_from_slice(name);
-            Request::decode(&bytes)
-        };
-        assert!(named(b"a").is_ok());
-        for name in [&b""[..], b".", b"..", b"a/b", b"a\0", &[0xff]] {
-            assert!(named(name).is_err(), "{name:?}");
-        }
-        let stretch = |offset: u64, length: u64| {
-            let mut bytes = vec![0x36];
-            bytes.extend_from_slice(hash.as_bytes());
-            bytes.extend_from_slice(&offset.to_be_bytes());
-            bytes.extend_from_slice(&length.to_be_bytes());
-            Request::decode(&bytes)
-        };
-        assert!(stretch(0, 1).is_ok());
-        assert!(stretch(0, 0).is_err());
-        assert!(stretch(u64::MAX, 1).is_err());
-        let mut unknown = vec![0x3a];
-        unknown.extend_from_slice(hash.as_bytes());
-        assert!(Request::decode(&unknown).is_err());
     }
 
     #[test]

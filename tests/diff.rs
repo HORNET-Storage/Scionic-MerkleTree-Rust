@@ -3,8 +3,8 @@
 mod support;
 
 use scionic_merkletree::{
-    build, build_with, diff, lookup, Builder, Change, Error, ExtraData, Kind, MemoryStore, Store,
-    Stored,
+    build, build_with, diff, lookup, Builder, Change, Error, ExtraData, HashAlg, Kind, MemoryStore,
+    Store, Stored,
 };
 use std::fs;
 use support::{bytes, sample_folder, small_chunks, small_options, write, TempDir};
@@ -170,4 +170,24 @@ fn trees_with_a_file_on_top_have_no_entries_to_compare() {
     assert!(diff(&store, &first, &empty).is_err());
     assert!(diff(&store, &empty, &second).is_err());
     assert_eq!(diff(&store, &empty, &empty).unwrap(), Vec::new());
+}
+
+#[test]
+fn sha3_512_trees_diff_and_mixed_algorithms_are_refused() {
+    let temp = TempDir::new("diff-sha3").unwrap();
+    let folder = sample_folder(temp.path(), "sample").unwrap();
+    let store = MemoryStore::new();
+    let old_sha256 = build(&store, &folder, &small_options().hash(HashAlg::Sha256)).unwrap();
+    let old_sha3 = build(&store, &folder, &small_options().hash(HashAlg::Sha3_512)).unwrap();
+    assert_eq!(diff(&store, &old_sha3, &old_sha3).unwrap(), Vec::new());
+    // Comparing a SHA-256 tree against a SHA3-512 tree is refused.
+    assert!(matches!(
+        diff(&store, &old_sha256, &old_sha3),
+        Err(Error::InvalidData { .. })
+    ));
+    write(folder.join("added.txt"), b"hello sha3").unwrap();
+    let new_sha3 = build(&store, &folder, &small_options().hash(HashAlg::Sha3_512)).unwrap();
+    let changes = diff(&store, &old_sha3, &new_sha3).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path(), "added.txt");
 }

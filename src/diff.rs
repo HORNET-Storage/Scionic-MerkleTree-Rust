@@ -76,6 +76,11 @@ pub fn diff_within(store: &dyn Store, old: &Root, new: &Root, most: usize) -> Re
 /// than `most`: every pair of folders it looks into holds a change, so the
 /// work is held by the same number.
 fn find_changes(store: &dyn Store, old: &Root, new: &Root, most: usize) -> Result<Vec<Change>> {
+    if old.alg() != new.alg() {
+        return Err(Error::InvalidData {
+            detail: "trees built with different hash algorithms cannot be compared".to_owned(),
+        });
+    }
     let old_top = record_of(store, old)?.top();
     let new_top = record_of(store, new)?.top();
     if old_top == new_top {

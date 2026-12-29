@@ -5,7 +5,7 @@ mod support;
 use scionic_merkletree::{
     build, file_of, lookup, read_file, read_file_to_vec, read_open, read_range, record_of,
     unwritable_on_windows, verify, write_to_disk, write_to_disk_with, Builder, Entry, Error,
-    ExtraData, Kind, MemoryStore, OpenFile, Root, Store, Stored, Target, WriteOptions,
+    ExtraData, HashAlg, Kind, MemoryStore, OpenFile, Root, Store, Stored, Target, WriteOptions,
     DEFAULT_MAX_WRITTEN_ENTRIES,
 };
 use std::fs;
@@ -245,7 +245,7 @@ fn a_path_is_found_or_it_is_not() {
     ] {
         assert!(lookup(&store, &root, path).is_err(), "{path:?}");
     }
-    let unknown = Root::of_record(b"no such tree");
+    let unknown = Root::of_record(HashAlg::Sha256, b"no such tree");
     assert!(lookup(&store, &unknown, "readme.txt").is_err());
 }
 

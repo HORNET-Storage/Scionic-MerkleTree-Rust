@@ -1,14 +1,67 @@
-//! SHA-256, and the two ways a hash is written as text: base32 for a root,
-//! and hex.
+//! Supported hash functions (SHA-256 and SHA3-512), and the two ways a hash is
+//! written as text: base32 for a CID/root, and hex.
 
+use crate::hash::{Hash, HashAlg};
 use crate::{Error, Result};
-use sha2::{Digest as _, Sha256};
 
 const BASE32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 const HEX_ALPHABET: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn sha256(input: &[u8]) -> [u8; 32] {
-    Sha256::digest(input).into()
+    use sha2::Digest as _;
+    sha2::Sha256::digest(input).into()
+}
+
+pub(crate) fn sha3_512(input: &[u8]) -> [u8; 64] {
+    use sha3::Digest as _;
+    sha3::Sha3_512::digest(input).into()
+}
+
+/// Incremental hasher parameterized by [`HashAlg`].
+pub(crate) enum Hasher {
+    Sha256(sha2::Sha256),
+    Sha3_512(sha3::Sha3_512),
+}
+
+impl Hasher {
+    pub(crate) fn new(alg: HashAlg) -> Self {
+        match alg {
+            HashAlg::Sha256 => {
+                use sha2::Digest as _;
+                Self::Sha256(sha2::Sha256::new())
+            }
+            HashAlg::Sha3_512 => {
+                use sha3::Digest as _;
+                Self::Sha3_512(sha3::Sha3_512::new())
+            }
+        }
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha256(hasher) => {
+                use sha2::Digest as _;
+                hasher.update(bytes);
+            }
+            Self::Sha3_512(hasher) => {
+                use sha3::Digest as _;
+                hasher.update(bytes);
+            }
+        }
+    }
+
+    pub(crate) fn finalize(self) -> Hash {
+        match self {
+            Self::Sha256(hasher) => {
+                use sha2::Digest as _;
+                Hash::from_sha256(hasher.finalize().into())
+            }
+            Self::Sha3_512(hasher) => {
+                use sha3::Digest as _;
+                Hash::from_sha3_512(hasher.finalize().into())
+            }
+        }
+    }
 }
 
 /// Lowercase base32 with no padding.
@@ -93,7 +146,7 @@ mod tests {
 
     #[test]
     fn base32_reads_back_what_it_writes_at_every_length() {
-        let bytes: Vec<u8> = (0_u16..64).map(|value| (value * 37 % 251) as u8).collect();
+        let bytes: Vec<u8> = (0_u16..72).map(|value| (value * 37 % 251) as u8).collect();
         for length in 0..bytes.len() {
             let text = base32_lower(&bytes[..length]);
             assert_eq!(base32_lower_decode(&text).unwrap(), &bytes[..length]);

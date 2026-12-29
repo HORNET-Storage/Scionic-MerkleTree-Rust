@@ -4,8 +4,8 @@ mod support;
 
 use scionic_merkletree::{
     file_of, folder_of, lookup, record_of, verify, verify_with, Builder, ChunkRef, Chunking, Entry,
-    Error, ExtraData, FileList, Hash, MemoryStore, Record, Root, Store, Stored, Target, Totals,
-    VerifyOptions,
+    Error, ExtraData, FileList, Hash, HashAlg, MemoryStore, Record, Root, Store, Stored, Target,
+    Totals, VerifyOptions,
 };
 use support::{bytes, sample_tree, small_chunks};
 
@@ -237,11 +237,11 @@ fn an_entry_cannot_give_what_is_under_it_another_size() {
 fn file_by_hand(store: &MemoryStore, chunks: &[&[u8]]) -> Target {
     let mut items = Vec::new();
     for chunk in chunks {
-        let item = ChunkRef::of(chunk).unwrap();
+        let item = ChunkRef::of(HashAlg::Sha256, chunk).unwrap();
         store.put(Stored::Chunk, &item.hash, chunk).unwrap();
         items.push(item);
     }
-    let list = FileList::new(items).unwrap();
+    let list = FileList::new(HashAlg::Sha256, items).unwrap();
     store
         .put(Stored::FileList, list.hash(), &list.encode())
         .unwrap();
@@ -317,8 +317,8 @@ fn a_chunk_cannot_be_listed_with_two_lengths() {
     let store = MemoryStore::new();
     let whole = bytes("whole", 16);
     let right = file_by_hand(&store, &[&whole]);
-    let item = ChunkRef::of(&whole).unwrap();
-    let shorter = FileList::new(vec![ChunkRef { length: 15, ..item }]).unwrap();
+    let item = ChunkRef::of(HashAlg::Sha256, &whole).unwrap();
+    let shorter = FileList::new(HashAlg::Sha256, vec![ChunkRef { length: 15, ..item }]).unwrap();
     store
         .put(Stored::FileList, shorter.hash(), &shorter.encode())
         .unwrap();
@@ -340,7 +340,10 @@ fn a_chunk_cannot_be_listed_with_two_lengths() {
 
     // Without the chunk's bytes, two lists that disagree are still refused.
     let bare = MemoryStore::new();
-    for list in [&shorter, &FileList::new(vec![item]).unwrap()] {
+    for list in [
+        &shorter,
+        &FileList::new(HashAlg::Sha256, vec![item]).unwrap(),
+    ] {
         bare.put(Stored::FileList, list.hash(), &list.encode())
             .unwrap();
     }
@@ -358,7 +361,7 @@ fn a_chunk_cannot_be_listed_with_two_lengths() {
 fn a_tree_is_checked_by_its_root_and_by_nothing_else() {
     let (_temp, store, root) = sample_tree("verify-root");
     // A root that the store has no record for.
-    let unknown = Root::of_record(b"nothing is kept under this");
+    let unknown = Root::of_record(HashAlg::Sha256, b"nothing is kept under this");
     assert!(matches!(
         verify(&store, &unknown),
         Err(Error::Missing {

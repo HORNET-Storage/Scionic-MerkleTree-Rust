@@ -18,10 +18,10 @@
 
 use crate::fastcdc::StreamChunker;
 use crate::format::{
-    ChunkRef, Chunking, FileList, FolderList, Kind, Record, Target, Totals, LIST_ITEM_BYTES,
-    MAX_CHUNK_BYTES, MAX_FOLDER_DEPTH, MAX_RECORD_BYTES,
+    ChunkRef, Chunking, FileList, FolderList, Kind, Record, Target, Totals, MAX_CHUNK_BYTES,
+    MAX_FOLDER_DEPTH, MAX_RECORD_BYTES,
 };
-use crate::hash::{Hash, Root};
+use crate::hash::{Hash, HashAlg, Root};
 use crate::store::{lent, load_record, missing, Store, Stored};
 use crate::threads::{cores, on_threads};
 use crate::wire::{
@@ -248,7 +248,7 @@ impl<'s> Intake<'s> {
             threads,
             ..Mode::default()
         };
-        let mut intake = Self::bare(store, Root::from_hash(Hash::ZERO), mode);
+        let mut intake = Self::bare(store, Root::from_hash(Hash::zero(top.alg())), mode);
         intake.measuring = Some(chunking);
         intake.refer(top)?;
         intake.drain()?;
@@ -327,7 +327,7 @@ impl<'s> Intake<'s> {
                 };
                 usize::try_from(most)
                     .unwrap_or(usize::MAX)
-                    .saturating_mul(LIST_ITEM_BYTES)
+                    .saturating_mul(self.root.alg().list_item_bytes())
                     .min(self.lists_left())
                     .saturating_add(1)
             }
@@ -426,11 +426,13 @@ impl<'s> Intake<'s> {
         // list that names a sound chunk wrongly must not cost the store it.
         match self.store.get(Stored::Chunk, &item.hash)? {
             None => Ok(false),
-            Some(bytes) if Hash::of(&bytes) == item.hash => Err(Error::SizeMismatch {
-                what: "a held chunk",
-                expected: u64::from(item.length),
-                actual: size,
-            }),
+            Some(bytes) if Hash::of(item.hash.alg(), &bytes) == item.hash => {
+                Err(Error::SizeMismatch {
+                    what: "a held chunk",
+                    expected: u64::from(item.length),
+                    actual: size,
+                })
+            }
             Some(_) => {
                 self.damaged(Stored::Chunk, &item.hash, "a stored chunk")?;
                 Ok(false)
@@ -490,12 +492,13 @@ impl<'s> Intake<'s> {
     /// looked for in turn. A list that is not there is wanted, and so is one
     /// that is damaged there.
     fn drain(&mut self) -> Result<()> {
+        let alg = self.root.alg();
         while let Some(target) = self.pending.pop() {
             match target.kind {
                 Kind::Folder => {
                     let held = self.store.get(Stored::FolderList, &target.hash)?;
                     let list = held.as_deref().map(|bytes| {
-                        FolderList::decode(bytes)
+                        FolderList::decode(alg, bytes)
                             .ok()
                             .filter(|list| *list.hash() == target.hash)
                     });
@@ -512,7 +515,7 @@ impl<'s> Intake<'s> {
                 Kind::File => {
                     let held = self.store.get(Stored::FileList, &target.hash)?;
                     let list = held.as_deref().map(|bytes| {
-                        FileList::decode(bytes)
+                        FileList::decode(alg, bytes)
                             .ok()
                             .filter(|list| *list.hash() == target.hash)
                     });
@@ -773,11 +776,12 @@ impl<'s> Intake<'s> {
     /// Chunks again every file that is held whole, and holds the result
     /// against the file's list. The chunks were hashed before this.
     fn rechunk_held(&mut self) -> Result<()> {
+        let alg = self.root.alg();
         for file in std::mem::take(&mut self.to_rechunk) {
             let Some(bytes) = self.store.get(Stored::FileList, &file)? else {
                 continue;
             };
-            let list = FileList::decode(&bytes)?;
+            let list = FileList::decode(alg, &bytes)?;
             let whole = list.items().iter().all(|item| {
                 self.chunks
                     .get(&item.hash)
@@ -870,6 +874,7 @@ impl<'s> Intake<'s> {
         // As for one chunk: a store that falls over leaves the intake done.
         self.failed = true;
         let store = self.store;
+        let alg = self.root.alg();
         let slots = Mutex::new(&mut self.chunks);
         let next = AtomicUsize::new(0);
         let work = || {
@@ -879,7 +884,7 @@ impl<'s> Intake<'s> {
                 let Some(&(frame, expected)) = frames.get(index) else {
                     return settled;
                 };
-                settled.push((index, take_chunk(store, &slots, frame, expected)));
+                settled.push((index, take_chunk(store, alg, &slots, frame, expected)));
             }
         };
         let workers = workers.clamp(1, frames.len());
@@ -921,24 +926,30 @@ impl<'s> Intake<'s> {
             Some(expected) if expected != arrived => Err(Error::NotWanted { what }),
             _ => Ok(()),
         };
+        let alg = self.root.alg();
         match tag {
             FRAME_RECORD => {
                 let what = Arrived::Record;
                 as_asked(what, "a record")?;
-                if Root::of_record(frame) != self.root {
+                if Root::of_record(alg, frame) != self.root {
                     return Err(Error::HashMismatch { what: "a record" });
                 }
                 if self.record.is_some() {
                     return Ok(Accepted { what, kept: false });
                 }
                 let record = Record::decode(frame)?;
+                if record.alg() != alg {
+                    return Err(invalid(
+                        "a record uses another hash algorithm than its root",
+                    ));
+                }
                 self.store.put(Stored::Record, self.root.as_hash(), frame)?;
                 self.taking(|intake| intake.begin(record))?;
                 Ok(Accepted { what, kept: true })
             }
             FRAME_FOLDER_LIST => {
                 self.recorded()?;
-                let list = FolderList::decode(body)?;
+                let list = FolderList::decode(alg, body)?;
                 let what = Arrived::FolderList(*list.hash());
                 as_asked(what, "a folder's list")?;
                 match self.folders.get(list.hash()) {
@@ -964,7 +975,7 @@ impl<'s> Intake<'s> {
             }
             FRAME_FILE_LIST => {
                 self.recorded()?;
-                let list = FileList::decode(body)?;
+                let list = FileList::decode(alg, body)?;
                 let what = Arrived::FileList(*list.hash());
                 as_asked(what, "a file's list")?;
                 match self.files.get(list.hash()) {
@@ -993,7 +1004,13 @@ impl<'s> Intake<'s> {
                 // store that falls over while it keeps the chunk leaves the
                 // intake done, never holding a chunk as kept that is not.
                 self.failed = true;
-                let taken = take_chunk(self.store, &Mutex::new(&mut self.chunks), frame, expected);
+                let taken = take_chunk(
+                    self.store,
+                    alg,
+                    &Mutex::new(&mut self.chunks),
+                    frame,
+                    expected,
+                );
                 self.failed = false;
                 let (hash, kept) = taken?;
                 if let Some(at) = kept {
@@ -1196,6 +1213,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// the lock before it is kept, so that two frames of one chunk keep it once.
 fn take_chunk(
     store: &dyn Store,
+    alg: HashAlg,
     slots: &Mutex<&mut HashMap<Hash, ChunkSlot>>,
     frame: &[u8],
     expected: Option<Arrived>,
@@ -1211,7 +1229,7 @@ fn take_chunk(
     if body.is_empty() || body.len() > MAX_CHUNK_BYTES {
         return Err(invalid("a chunk does not hold 1 byte to 8 MiB"));
     }
-    let hash = Hash::of(body);
+    let hash = Hash::of(alg, body);
     if expected.is_some_and(|expected| expected != Arrived::Chunk(hash)) {
         return Err(Error::NotWanted { what: "a chunk" });
     }
@@ -1532,7 +1550,8 @@ mod tests {
         // each time. Memory that each place kept for the longest frame it
         // held would come to all of them: 128 MiB.
         let store = MemoryStore::new();
-        let mut intake = Intake::new(&store, Root::of_record(b"no such tree")).unwrap();
+        let mut intake =
+            Intake::new(&store, Root::of_record(HashAlg::Sha256, b"no such tree")).unwrap();
         let long = vec![FRAME_CHUNK; (1 << 20) + 1];
         let short = [FRAME_CHUNK, 1];
         let places = 128;

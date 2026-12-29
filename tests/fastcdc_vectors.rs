@@ -15,7 +15,7 @@
 
 mod support;
 
-use scionic_merkletree::{file_of, Builder, Chunking, Hash, MemoryStore};
+use scionic_merkletree::{file_of, Builder, Chunking, Hash, HashAlg, MemoryStore};
 use std::collections::BTreeSet;
 use std::path::Path;
 use support::bytes as corpus_bytes;
@@ -108,7 +108,7 @@ fn every_case_is_chunked_where_the_manifest_says() {
         for chunk in Chunking::FastCdcV1.cut(&data) {
             end += chunk.len();
             ends.push(end);
-            hashes.push(Hash::of(chunk).to_hex());
+            hashes.push(Hash::of(HashAlg::Sha256, chunk).to_hex());
         }
         assert_eq!(ends, expected_ends, "{name}: where the chunks end");
         assert_eq!(hashes, expected_hashes, "{name}: the chunks' hashes");
@@ -164,7 +164,7 @@ fn an_edit_changes_only_the_chunks_around_it() {
         let in_base: BTreeSet<Hash> = Chunking::FastCdcV1
             .cut(&base)
             .iter()
-            .map(|chunk| Hash::of(chunk))
+            .map(|chunk| Hash::of(HashAlg::Sha256, chunk))
             .collect();
         let expected: Vec<bool> = case
             .get("reused")
@@ -176,7 +176,7 @@ fn an_edit_changes_only_the_chunks_around_it() {
         let shared: Vec<bool> = Chunking::FastCdcV1
             .cut(&edited)
             .iter()
-            .map(|chunk| in_base.contains(&Hash::of(chunk)))
+            .map(|chunk| in_base.contains(&Hash::of(HashAlg::Sha256, chunk)))
             .collect();
         assert_eq!(
             shared, expected,

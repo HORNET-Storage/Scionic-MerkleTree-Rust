@@ -5,13 +5,14 @@ mod support;
 
 use scionic_merkletree::{
     build, export, fetch, file_of, folder_of, import, lookup, record_of, verify, Error, Frame,
-    Kind, MemoryStore, Refusal, Remote, Request, Responder, Root, Store, Stored, Target,
+    HashAlg, Kind, MemoryStore, Refusal, Remote, Request, Responder, Root, Store, Stored, Target,
     BUNDLE_MAGIC, FRAME_CHUNK, FRAME_FILE_BRANCH, FRAME_FILE_LIST, FRAME_FOLDER_BRANCH,
     FRAME_FOLDER_LIST, FRAME_RECORD,
 };
 use std::fs;
 use support::{
-    bytes, contents, sample_folder, sample_tree, small_options, write, TempDir, TestPeer,
+    bytes, contents, sample_folder, sample_tree, sample_tree_with_hash, small_options, write,
+    TempDir, TestPeer,
 };
 
 fn target_at(store: &MemoryStore, root: &Root, path: &str) -> Target {
@@ -45,7 +46,7 @@ fn a_tree_is_fetched_whole_into_an_empty_store() {
             Request::Folder(folder) => {
                 assert!(known.contains(&folder));
                 let list = dest.get(Stored::FolderList, &folder).unwrap().unwrap();
-                let list = scionic_merkletree::FolderList::decode(&list).unwrap();
+                let list = scionic_merkletree::FolderList::decode(folder.alg(), &list).unwrap();
                 known.extend(list.entries().iter().map(|entry| *entry.hash()));
             }
             Request::File(file) => assert!(known.contains(&file)),
@@ -70,7 +71,7 @@ fn chunks_are_asked_for_by_their_file_and_their_numbers() {
     fetch(&dest, &root, &mut peer).unwrap();
     let model = target_at(&source, &root, "weights/model.bin");
     // The file has 63 chunks, and two names. All of its chunks are asked
-    // for once, in one request of 45 bytes.
+    // for once, in one request of 46 bytes.
     let for_model: Vec<&Vec<u8>> = peer
         .wire
         .requests
@@ -83,7 +84,7 @@ fn chunks_are_asked_for_by_their_file_and_their_numbers() {
         })
         .collect();
     assert_eq!(for_model.len(), 1);
-    assert_eq!(for_model[0].len(), 45);
+    assert_eq!(for_model[0].len(), 46);
     assert_eq!(
         Request::decode(for_model[0]).unwrap(),
         Request::Chunks {
@@ -389,7 +390,7 @@ fn a_tree_goes_through_a_bundle_and_back() {
     other[0] ^= 1;
     assert!(import(&MemoryStore::new(), &root, &mut other.as_slice()).is_err());
     // A bundle of one tree is not taken for another.
-    let wrong = Root::of_record(b"another tree");
+    let wrong = Root::of_record(HashAlg::Sha256, b"another tree");
     assert!(matches!(
         import(&MemoryStore::new(), &wrong, &mut bundle.as_slice()),
         Err(Error::HashMismatch { .. })
@@ -401,7 +402,7 @@ fn a_responder_says_what_it_does_not_hold_and_what_lies_outside() {
     let (_temp, source, root) = sample_tree("sync-refusals");
     let model = target_at(&source, &root, "weights/model.bin");
     let weights = target_at(&source, &root, "weights");
-    let unknown = scionic_merkletree::Hash::of(b"nobody holds this");
+    let unknown = scionic_merkletree::Hash::of(HashAlg::Sha256, b"nobody holds this");
     let responder = Responder::new(&source);
     let answer = |request: Request| {
         let mut frames = Vec::new();
@@ -537,4 +538,41 @@ fn a_responder_says_what_it_does_not_hold_and_what_lies_outside() {
     }
     assert_eq!(frames, 0);
     assert_eq!(weights.kind, Kind::Folder);
+}
+
+#[test]
+fn sha3_512_tree_syncs_through_peer_remote_and_bundle() {
+    let (_temp, source, root) = sample_tree_with_hash("sync-sha3", HashAlg::Sha3_512);
+    assert_eq!(root.alg(), HashAlg::Sha3_512);
+    assert!(root.to_text().starts_with("bafkriq"));
+
+    // Whole fetch.
+    let dest = MemoryStore::new();
+    let mut peer = TestPeer::new(&source);
+    let summary = fetch(&dest, &root, &mut peer).unwrap();
+    assert_eq!(summary, verify(&dest, &root).unwrap());
+    assert_eq!(contents(&dest), contents(&source));
+
+    // Remote lookup, stretch read, entries, and have.
+    let content = bytes("model", 1_000);
+    let mut peer = TestPeer::new(&source);
+    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let model = remote.lookup("weights/model.bin").unwrap().unwrap();
+    assert_eq!(model.hash().alg(), HashAlg::Sha3_512);
+    assert!(remote.lookup("weights/absent").unwrap().is_none());
+    let mut out = Vec::new();
+    remote.read(&model.target(), 100, 333, &mut out).unwrap();
+    assert_eq!(out, &content[100..433]);
+    let map = remote.have(&model.target()).unwrap();
+    assert_eq!((map.count(), map.held()), (63, 63));
+    let weights = remote.lookup("weights").unwrap().unwrap();
+    assert_eq!(remote.entries(&weights.target(), 0, 10).unwrap().total, 3);
+
+    // Bundle export and import.
+    let mut bundle = Vec::new();
+    export(&source, &root, &mut bundle).unwrap();
+    let imported = MemoryStore::new();
+    let summary = import(&imported, &root, &mut bundle.as_slice()).unwrap();
+    assert_eq!(summary, verify(&imported, &root).unwrap());
+    assert_eq!(contents(&imported), contents(&source));
 }

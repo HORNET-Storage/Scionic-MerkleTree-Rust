@@ -38,11 +38,11 @@ pub use fastcdc::{
 pub use format::{
     check_name, file_hash, folder_hash, ChunkRef, Chunking, Entry, ExtraData, FileBranch, FileList,
     FolderBranch, FolderList, Kind, OpenFile, OpenFolder, Record, Target, Totals,
-    CHUNKING_FASTCDC_V1, CHUNKING_KEY, LIST_ITEM_BYTES, MAX_CARRIED_NODES, MAX_CHUNK_BYTES,
-    MAX_ENTRY_BYTES, MAX_EXTRA_BYTES, MAX_EXTRA_NAME_BYTES, MAX_EXTRA_VALUES,
-    MAX_EXTRA_VALUE_BYTES, MAX_FOLDER_DEPTH, MAX_NAME_BYTES, MAX_RECORD_BYTES, TIMESTAMP_KEY,
+    CHUNKING_FASTCDC_V1, CHUNKING_KEY, MAX_CARRIED_NODES, MAX_CHUNK_BYTES, MAX_ENTRY_BYTES,
+    MAX_EXTRA_BYTES, MAX_EXTRA_NAME_BYTES, MAX_EXTRA_VALUES, MAX_EXTRA_VALUE_BYTES,
+    MAX_FOLDER_DEPTH, MAX_LIST_ITEM_BYTES, MAX_NAME_BYTES, MAX_RECORD_BYTES, TIMESTAMP_KEY,
 };
-pub use hash::{Hash, Root};
+pub use hash::{Hash, HashAlg, Root, MAX_DIGEST_BYTES};
 pub use intake::{verify, verify_with, Accepted, Arrived, Intake, Summary, VerifyOptions};
 pub use read::{
     file_of, folder_of, lookup, read_file, read_file_to_vec, read_open, read_range, record_of,

@@ -14,7 +14,7 @@ mod support;
 use scionic_merkletree::{
     export, file_branch_frame, file_of, folder_branch_frame, folder_of, lookup, record_of, serve,
     Builder, ChunkRef, Chunking, Entry, ExtraData, FileBranch, FileList, FolderBranch, FolderList,
-    Frame, Hash, MemoryStore, Record, Request, Responder, Root, Target,
+    Frame, Hash, HashAlg, MemoryStore, Record, Request, Responder, Root, Target,
 };
 use std::path::{Path, PathBuf};
 use support::bytes;
@@ -166,9 +166,19 @@ struct Tree {
 }
 
 /// Builds one tree, and writes down every byte of it.
-fn tree(name: &str, chunking: &str, record_extra: &[(&str, &str)], top: Json) -> (Json, Tree) {
+fn tree(
+    name: &str,
+    alg: HashAlg,
+    chunking: &str,
+    record_extra: &[(&str, &str)],
+    top: Json,
+) -> (Json, Tree) {
     let store = MemoryStore::new();
-    let mut builder = Builder::new(&store, Chunking::from_tag(chunking.as_bytes()).unwrap());
+    let mut builder = Builder::with_hash(
+        &store,
+        Chunking::from_tag(chunking.as_bytes()).unwrap(),
+        alg,
+    );
     let target = build_node(&mut builder, &top);
     let mut extra = ExtraData::new();
     for (name, value) in record_extra {
@@ -189,16 +199,16 @@ fn tree(name: &str, chunking: &str, record_extra: &[(&str, &str)], top: Json) ->
         at += 4 + length;
         let (kind, hash, size) = match frame[0] {
             0x21 => {
-                let list = FileList::decode(&frame[1..]).unwrap();
+                let list = FileList::decode(alg, &frame[1..]).unwrap();
                 ("file", *list.hash(), list.size())
             }
             0x22 => {
-                let list = FolderList::decode(&frame[1..]).unwrap();
+                let list = FolderList::decode(alg, &frame[1..]).unwrap();
                 ("folder", *list.hash(), list.size())
             }
             0x25 => {
                 chunks.push(object(vec![
-                    ("hash", text(Hash::of(&frame[1..]).to_hex())),
+                    ("hash", text(Hash::of(alg, &frame[1..]).to_hex())),
                     ("length", number(frame.len() as u64 - 1)),
                 ]));
                 continue;
@@ -214,6 +224,7 @@ fn tree(name: &str, chunking: &str, record_extra: &[(&str, &str)], top: Json) ->
     }
     let described = object(vec![
         ("name", text(name)),
+        ("hash", text(alg.name())),
         ("chunking", text(chunking)),
         (
             "extra",
@@ -235,7 +246,10 @@ fn tree(name: &str, chunking: &str, record_extra: &[(&str, &str)], top: Json) ->
         ("lists", Json::Array(lists)),
         ("chunk_list", Json::Array(chunks)),
         ("bundle_length", number(bundle.len() as u64)),
-        ("bundle_sha256", text(Hash::of(&bundle).to_hex())),
+        (
+            "bundle_sha256",
+            text(Hash::of(HashAlg::Sha256, &bundle).to_hex()),
+        ),
     ]);
     (described, Tree { store, root })
 }
@@ -250,6 +264,7 @@ fn target_json(target: &Target) -> Json {
                 "folder"
             }),
         ),
+        ("alg", text(target.hash.alg().name())),
         ("hash", text(target.hash.to_hex())),
         ("size", number(target.size)),
     ])
@@ -298,8 +313,8 @@ fn entry_raw(kind: u8, size: u64, hash: &Hash, name: &[u8]) -> Vec<u8> {
     out
 }
 
-fn record_raw(kind: u8, top: &Target, totals: [u64; 3], extra: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x20, kind];
+fn record_raw(alg_code: u8, kind: u8, top: &Target, totals: [u64; 3], extra: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x20, alg_code, kind];
     out.extend_from_slice(&top.size.to_be_bytes());
     out.extend_from_slice(top.hash.as_bytes());
     for total in totals {
@@ -342,24 +357,26 @@ impl Refused {
         );
     }
 
-    fn file_list(&mut self, what: &str, bytes: &[u8]) {
-        let refused = FileList::decode(bytes).is_err();
-        self.add("file-list", what, bytes, Vec::new(), refused);
+    fn file_list(&mut self, what: &str, alg: HashAlg, bytes: &[u8]) {
+        let refused = FileList::decode(alg, bytes).is_err();
+        let more = vec![("alg", text(alg.name()))];
+        self.add("file-list", what, bytes, more, refused);
     }
 
     /// A file's list that is well formed, and does not fit a way of chunking.
-    fn file_list_chunking(&mut self, what: &str, chunking: &str, bytes: &[u8]) {
-        let list = FileList::decode(bytes).unwrap();
+    fn file_list_chunking(&mut self, what: &str, alg: HashAlg, chunking: &str, bytes: &[u8]) {
+        let list = FileList::decode(alg, bytes).unwrap();
         let refused = list
             .check_chunking(Chunking::from_tag(chunking.as_bytes()).unwrap())
             .is_err();
-        let more = vec![("chunking", text(chunking))];
+        let more = vec![("alg", text(alg.name())), ("chunking", text(chunking))];
         self.add("file-list-chunking", what, bytes, more, refused);
     }
 
-    fn folder_list(&mut self, what: &str, bytes: &[u8]) {
-        let refused = FolderList::decode(bytes).is_err();
-        self.add("folder-list", what, bytes, Vec::new(), refused);
+    fn folder_list(&mut self, what: &str, alg: HashAlg, bytes: &[u8]) {
+        let refused = FolderList::decode(alg, bytes).is_err();
+        let more = vec![("alg", text(alg.name()))];
+        self.add("folder-list", what, bytes, more, refused);
     }
 
     fn file_branch(&mut self, what: &str, against: &Target, bytes: &[u8]) {
@@ -454,50 +471,91 @@ fn sample_top() -> Json {
 fn manifest() -> Json {
     let top_file = |parts: Vec<Json>| object(vec![("file", Json::Array(parts))]);
     let (mut trees, mut built) = (Vec::new(), Vec::new());
-    for (name, chunking, extra, top) in [
-        ("empty-file", "fixed-16", vec![], top_file(Vec::new())),
+    for (name, alg, chunking, extra, top) in [
+        (
+            "empty-file",
+            HashAlg::Sha256,
+            "fixed-16",
+            vec![],
+            top_file(Vec::new()),
+        ),
         (
             "one-chunk",
+            HashAlg::Sha256,
             "fixed-16",
             vec![],
             top_file(vec![part("one", 5)]),
         ),
         (
             "three-chunks",
+            HashAlg::Sha256,
             "fixed-16",
             vec![],
             top_file(vec![part("three", 40)]),
         ),
         (
             "a-chunk-twice",
+            HashAlg::Sha256,
             "fixed-16",
             vec![],
             top_file(vec![part("x", 16), part("y", 16), part("x", 16)]),
         ),
         (
             "empty-folder",
+            HashAlg::Sha256,
             "fixed-16",
             vec![],
             object(vec![("folder", Json::Array(Vec::new()))]),
         ),
         (
             "folder",
+            HashAlg::Sha256,
             "fixed-16",
             vec![("name", "a sample")],
             sample_top(),
         ),
         (
             "chunked-by-content",
+            HashAlg::Sha256,
+            "fastcdc-v1",
+            vec![],
+            top_file(vec![part("scionic-fastcdc-v1:corpus:random_3mib", 3 << 20)]),
+        ),
+        (
+            "empty-file-sha3-512",
+            HashAlg::Sha3_512,
+            "fixed-16",
+            vec![],
+            top_file(Vec::new()),
+        ),
+        (
+            "three-chunks-sha3-512",
+            HashAlg::Sha3_512,
+            "fixed-16",
+            vec![],
+            top_file(vec![part("three", 40)]),
+        ),
+        (
+            "folder-sha3-512",
+            HashAlg::Sha3_512,
+            "fixed-16",
+            vec![("name", "a sample")],
+            sample_top(),
+        ),
+        (
+            "chunked-by-content-sha3-512",
+            HashAlg::Sha3_512,
             "fastcdc-v1",
             vec![],
             top_file(vec![part("scionic-fastcdc-v1:corpus:random_3mib", 3 << 20)]),
         ),
     ] {
-        let (described, tree) = tree(name, chunking, &extra, top);
+        let (described, tree) = tree(name, alg, chunking, &extra, top);
         trees.push(described);
         built.push(tree);
     }
     let sample = &built[5];
+    let sample_sha3 = &built[9];
     let top = at(sample, "");
     let weights = at(sample, "weights");
     let model = at(sample, "weights/model.bin");
@@ -505,7 +563,13 @@ fn manifest() -> Json {
     let model_list = file_of(&sample.store, &model).unwrap();
     let top_list = folder_of(&sample.store, &top).unwrap();
 
-    // Parts of the sample folder, as they are shown.
+    let top_sha3 = at(sample_sha3, "");
+    let weights_sha3 = at(sample_sha3, "weights");
+    let model_sha3 = at(sample_sha3, "weights/model.bin");
+    let shard_b_sha3 = at(sample_sha3, "weights/shards/b.bin");
+    let model_list_sha3 = file_of(&sample_sha3.store, &model_sha3).unwrap();
+
+    // Parts of the sample folders, as they are shown.
     let mut branches = Vec::new();
     for (start, end) in [(0, 1), (0, 63), (62, 63), (6, 28), (31, 33)] {
         let branch = model_list.open(start, end).unwrap();
@@ -538,27 +602,58 @@ fn manifest() -> Json {
             ("frame", hex(&folder_branch_frame(&branch))),
         ]));
     }
+    {
+        let branch = model_list_sha3.open(6, 28).unwrap();
+        branches.push(object(vec![
+            ("tree", text("folder-sha3-512")),
+            ("path", text("weights/model.bin")),
+            ("of", target_json(&model_sha3)),
+            ("start", number(6)),
+            ("end", number(28)),
+            (
+                "starts_at_byte",
+                number(branch.check(&model_sha3, None).unwrap()),
+            ),
+            ("frame", hex(&file_branch_frame(&branch))),
+        ]));
+        for (path, start, end) in [("", 2, 3), ("weights", 0, 2)] {
+            let of = at(sample_sha3, path);
+            let branch = folder_of(&sample_sha3.store, &of)
+                .unwrap()
+                .open(start, end)
+                .unwrap();
+            branch.check(&of).unwrap();
+            branches.push(object(vec![
+                ("tree", text("folder-sha3-512")),
+                ("path", text(path)),
+                ("of", target_json(&of)),
+                ("start", number(start)),
+                ("end", number(end)),
+                ("frame", hex(&folder_branch_frame(&branch))),
+            ]));
+        }
+    }
 
     // One name of a folder: there, and not there.
     let mut names = Vec::new();
-    for (path, name) in [
-        ("", "readme.txt"),
-        ("", "weights"),
-        ("", "a"),
-        ("", "readme.txs"),
-        ("", "zzz"),
-        ("weights", "model.bin"),
-        ("weights", "absent"),
-        ("nothing-here", "anything"),
+    for (tree_name, src, path, name) in [
+        ("folder", sample, "", "readme.txt"),
+        ("folder", sample, "", "weights"),
+        ("folder", sample, "", "a"),
+        ("folder", sample, "", "readme.txs"),
+        ("folder", sample, "", "zzz"),
+        ("folder", sample, "weights", "model.bin"),
+        ("folder", sample, "weights", "absent"),
+        ("folder", sample, "nothing-here", "anything"),
+        ("folder-sha3-512", sample_sha3, "", "readme.txt"),
+        ("folder-sha3-512", sample_sha3, "", "readme.txs"),
+        ("folder-sha3-512", sample_sha3, "nothing-here", "anything"),
     ] {
-        let of = at(sample, path);
-        let branch = folder_of(&sample.store, &of)
-            .unwrap()
-            .open_name(name)
-            .unwrap();
+        let of = at(src, path);
+        let branch = folder_of(&src.store, &of).unwrap().open_name(name).unwrap();
         let found = branch.check_name(&of, name).unwrap().is_some();
         names.push(object(vec![
-            ("tree", text("folder")),
+            ("tree", text(tree_name)),
             ("path", text(path)),
             ("of", target_json(&of)),
             ("name", text(name)),
@@ -568,15 +663,22 @@ fn manifest() -> Json {
     }
 
     // Every kind of request, and what the sample's holder answers.
-    let unknown = Hash::of(b"nobody holds this");
+    let unknown = Hash::of(HashAlg::Sha256, b"nobody holds this");
     let readme_chunk = file_of(&sample.store, &at(sample, "readme.txt"))
         .unwrap()
         .items()[0]
         .hash;
-    let asked: Vec<(&str, Request)> = vec![
-        ("the record", Request::Record(sample.root)),
-        ("the top folder's list", Request::Folder(top.hash)),
+    let asked: Vec<(&str, &Tree, &str, Request)> = vec![
+        ("folder", sample, "the record", Request::Record(sample.root)),
         (
+            "folder",
+            sample,
+            "the top folder's list",
+            Request::Folder(top.hash),
+        ),
+        (
+            "folder",
+            sample,
             "two entries of weights, from the second",
             Request::FolderBranch {
                 folder: weights.hash,
@@ -585,14 +687,23 @@ fn manifest() -> Json {
             },
         ),
         (
+            "folder",
+            sample,
             "one name of the top folder",
             Request::FolderName {
                 folder: top.hash,
                 name: "readme.txt".to_owned(),
             },
         ),
-        ("a file's list", Request::File(shard_b.hash)),
         (
+            "folder",
+            sample,
+            "a file's list",
+            Request::File(shard_b.hash),
+        ),
+        (
+            "folder",
+            sample,
             "four items of a file's list, from the fourth",
             Request::FileBranch {
                 file: model.hash,
@@ -601,6 +712,8 @@ fn manifest() -> Json {
             },
         ),
         (
+            "folder",
+            sample,
             "the branch that holds 40 bytes of a file, from byte 100",
             Request::FileBytes {
                 file: model.hash,
@@ -609,6 +722,8 @@ fn manifest() -> Json {
             },
         ),
         (
+            "folder",
+            sample,
             "ten chunks of a file that has three",
             Request::Chunks {
                 file: shard_b.hash,
@@ -616,10 +731,22 @@ fn manifest() -> Json {
                 count: 10,
             },
         ),
-        ("one chunk", Request::Chunk(readme_chunk)),
-        ("which chunks of a file are held", Request::Have(model.hash)),
-        ("a file that is not held", Request::File(unknown)),
+        ("folder", sample, "one chunk", Request::Chunk(readme_chunk)),
         (
+            "folder",
+            sample,
+            "which chunks of a file are held",
+            Request::Have(model.hash),
+        ),
+        (
+            "folder",
+            sample,
+            "a file that is not held",
+            Request::File(unknown),
+        ),
+        (
+            "folder",
+            sample,
             "chunks beyond a file's last",
             Request::Chunks {
                 file: shard_b.hash,
@@ -627,12 +754,43 @@ fn manifest() -> Json {
                 count: 1,
             },
         ),
+        (
+            "folder-sha3-512",
+            sample_sha3,
+            "the sha3-512 record",
+            Request::Record(sample_sha3.root),
+        ),
+        (
+            "folder-sha3-512",
+            sample_sha3,
+            "the sha3-512 top folder's list",
+            Request::Folder(top_sha3.hash),
+        ),
+        (
+            "folder-sha3-512",
+            sample_sha3,
+            "one name of the sha3-512 top folder",
+            Request::FolderName {
+                folder: top_sha3.hash,
+                name: "readme.txt".to_owned(),
+            },
+        ),
+        (
+            "folder-sha3-512",
+            sample_sha3,
+            "chunks of a sha3-512 file",
+            Request::Chunks {
+                file: shard_b_sha3.hash,
+                start: 0,
+                count: 10,
+            },
+        ),
     ];
     let mut answers = Vec::new();
-    for (what, request) in &asked {
-        let frames = answer(sample, request);
+    for (tree_name, src, what, request) in &asked {
+        let frames = answer(src, request);
         answers.push(object(vec![
-            ("tree", text("folder")),
+            ("tree", text(*tree_name)),
             ("what", text(*what)),
             ("request", hex(&request.encode())),
             (
@@ -644,7 +802,7 @@ fn manifest() -> Json {
     // The same on a connection: the first, the eighth and the eleventh.
     let mut sent = Vec::new();
     for place in [0, 7, 10] {
-        let request = asked[place].1.encode();
+        let request = asked[place].3.encode();
         sent.extend_from_slice(&(request.len() as u32).to_be_bytes());
         sent.extend_from_slice(&request);
     }
@@ -663,14 +821,22 @@ fn manifest() -> Json {
     let totals = record.totals();
     let right = [totals.chunks, totals.chunk_bytes, totals.list_bytes];
     let chunking = extra_raw(&[(b"chunking", b"fixed-16")]);
+    let sha256_code = HashAlg::Sha256.code();
     let mut changed = honest.clone();
     changed[0] = 0x21;
     refused.record("another first byte", &changed);
+    let mut bad_alg = honest.clone();
+    bad_alg[1] = 0x13;
+    refused.record("an unknown hash algorithm in a record (sha2-512)", &bad_alg);
+    bad_alg[1] = 0x1e;
+    refused.record("an unknown hash algorithm in a record (blake3)", &bad_alg);
+    bad_alg[1] = HashAlg::Sha3_512.code();
+    refused.record("a record naming sha3-512 with a 32-byte digest", &bad_alg);
     refused.record("a byte after its end", &[honest.clone(), vec![0]].concat());
     refused.record("cut short by a byte", &honest[..honest.len() - 1]);
     refused.record(
         "it does not say how the tree was chunked",
-        &record_raw(2, &top, right, &extra_raw(&[])),
+        &record_raw(sha256_code, 2, &top, right, &extra_raw(&[])),
     );
     for tag in [
         "fastcdc-v2",
@@ -682,28 +848,53 @@ fn manifest() -> Json {
     ] {
         refused.record(
             &format!("a way of chunking that is not known: {tag:?}"),
-            &record_raw(2, &top, right, &extra_raw(&[(b"chunking", tag.as_bytes())])),
+            &record_raw(
+                sha256_code,
+                2,
+                &top,
+                right,
+                &extra_raw(&[(b"chunking", tag.as_bytes())]),
+            ),
         );
     }
     refused.record(
         "a kind that is neither a file nor a folder",
-        &record_raw(3, &top, right, &chunking),
+        &record_raw(sha256_code, 3, &top, right, &chunking),
     );
     refused.record(
         "more chunks than chunk bytes",
-        &record_raw(2, &top, [right[1] + 1, right[1], right[2] * 40], &chunking),
+        &record_raw(
+            sha256_code,
+            2,
+            &top,
+            [right[1] + 1, right[1], right[2] * 40],
+            &chunking,
+        ),
     );
     refused.record(
         "more chunk bytes than the tree's size",
-        &record_raw(2, &top, [right[0], top.size + 1, right[2]], &chunking),
+        &record_raw(
+            sha256_code,
+            2,
+            &top,
+            [right[0], top.size + 1, right[2]],
+            &chunking,
+        ),
     );
     refused.record(
         "fewer list bytes than 36 a chunk",
-        &record_raw(2, &top, [right[0], right[1], right[0] * 36 - 1], &chunking),
+        &record_raw(
+            sha256_code,
+            2,
+            &top,
+            [right[0], right[1], right[0] * 36 - 1],
+            &chunking,
+        ),
     );
     refused.record(
         "extra values out of order",
         &record_raw(
+            sha256_code,
             2,
             &top,
             right,
@@ -713,6 +904,7 @@ fn manifest() -> Json {
     refused.record(
         "an extra value's name twice",
         &record_raw(
+            sha256_code,
             2,
             &top,
             right,
@@ -722,6 +914,7 @@ fn manifest() -> Json {
     refused.record(
         "an extra value with no name",
         &record_raw(
+            sha256_code,
             2,
             &top,
             right,
@@ -729,58 +922,117 @@ fn manifest() -> Json {
         ),
     );
 
-    let item = |seed: &str, length: u32| {
-        let mut bytes = Hash::of(seed.as_bytes()).as_bytes().to_vec();
+    let item = |alg: HashAlg, seed: &str, length: u32| {
+        let mut bytes = Hash::of(alg, seed.as_bytes()).as_bytes().to_vec();
         bytes.extend_from_slice(&length.to_be_bytes());
         bytes
     };
-    refused.file_list("35 bytes", &item("a", 16)[..35]);
-    refused.file_list("a chunk of no bytes", &item("a", 0));
-    refused.file_list("a chunk of more than 8 MiB", &item("a", (8 << 20) + 1));
+    refused.file_list(
+        "35 bytes",
+        HashAlg::Sha256,
+        &item(HashAlg::Sha256, "a", 16)[..35],
+    );
+    refused.file_list(
+        "67 bytes for sha3-512",
+        HashAlg::Sha3_512,
+        &item(HashAlg::Sha3_512, "a", 16)[..67],
+    );
+    refused.file_list(
+        "a chunk of no bytes",
+        HashAlg::Sha256,
+        &item(HashAlg::Sha256, "a", 0),
+    );
+    refused.file_list(
+        "a chunk of more than 8 MiB",
+        HashAlg::Sha256,
+        &item(HashAlg::Sha256, "a", (8 << 20) + 1),
+    );
     refused.file_list_chunking(
         "a chunk in the middle that is shorter than the tree's chunks",
+        HashAlg::Sha256,
         "fixed-16",
-        &[item("a", 16), item("b", 9), item("c", 16)].concat(),
+        &[
+            item(HashAlg::Sha256, "a", 16),
+            item(HashAlg::Sha256, "b", 9),
+            item(HashAlg::Sha256, "c", 16),
+        ]
+        .concat(),
     );
     refused.file_list_chunking(
         "a last chunk that is longer than the tree's chunks",
+        HashAlg::Sha256,
         "fixed-16",
-        &[item("a", 16), item("b", 17)].concat(),
+        &[
+            item(HashAlg::Sha256, "a", 16),
+            item(HashAlg::Sha256, "b", 17),
+        ]
+        .concat(),
     );
     refused.file_list_chunking(
         "a chunk that is not the last and holds exactly 512 KiB",
+        HashAlg::Sha256,
         "fastcdc-v1",
-        &[item("a", 512 << 10), item("b", 1)].concat(),
+        &[
+            item(HashAlg::Sha256, "a", 512 << 10),
+            item(HashAlg::Sha256, "b", 1),
+        ]
+        .concat(),
     );
     refused.file_list_chunking(
         "small chunks in a tree that is chunked by content",
+        HashAlg::Sha256,
         "fastcdc-v1",
-        &[item("a", 16), item("b", 16)].concat(),
+        &[
+            item(HashAlg::Sha256, "a", 16),
+            item(HashAlg::Sha256, "b", 16),
+        ]
+        .concat(),
     );
 
-    let some = Hash::of(b"some file");
+    let some = Hash::of(HashAlg::Sha256, b"some file");
     let entries = |names: &[&[u8]]| -> Vec<u8> {
         names
             .iter()
             .flat_map(|name| entry_raw(1, 1, &some, name))
             .collect()
     };
-    FolderList::decode(&entries(&[b"a", b"b"])).unwrap();
-    refused.folder_list("two names out of order", &entries(&[b"b", b"a"]));
-    refused.folder_list("one name twice", &entries(&[b"a", b"a"]));
-    refused.folder_list("a name with a slash", &entries(&[b"a/b"]));
-    refused.folder_list("the name of one dot", &entries(&[b"."]));
-    refused.folder_list("the name of two dots", &entries(&[b".."]));
-    refused.folder_list("an empty name", &entries(&[b""]));
-    refused.folder_list("a name with a zero byte", &entries(&[b"a\0b"]));
-    refused.folder_list("a name that is not UTF-8", &entries(&[b"a\xffb"]));
-    refused.folder_list("a name of 256 bytes", &entries(&[&[b'a'; 256]]));
+    FolderList::decode(HashAlg::Sha256, &entries(&[b"a", b"b"])).unwrap();
+    refused.folder_list(
+        "two names out of order",
+        HashAlg::Sha256,
+        &entries(&[b"b", b"a"]),
+    );
+    refused.folder_list("one name twice", HashAlg::Sha256, &entries(&[b"a", b"a"]));
+    refused.folder_list("a name with a slash", HashAlg::Sha256, &entries(&[b"a/b"]));
+    refused.folder_list("the name of one dot", HashAlg::Sha256, &entries(&[b"."]));
+    refused.folder_list("the name of two dots", HashAlg::Sha256, &entries(&[b".."]));
+    refused.folder_list("an empty name", HashAlg::Sha256, &entries(&[b""]));
+    refused.folder_list(
+        "a name with a zero byte",
+        HashAlg::Sha256,
+        &entries(&[b"a\0b"]),
+    );
+    refused.folder_list(
+        "a name that is not UTF-8",
+        HashAlg::Sha256,
+        &entries(&[b"a\xffb"]),
+    );
+    refused.folder_list(
+        "a name of 256 bytes",
+        HashAlg::Sha256,
+        &entries(&[&[b'a'; 256]]),
+    );
     refused.folder_list(
         "a kind that is neither a file nor a folder",
+        HashAlg::Sha256,
         &entry_raw(0, 1, &some, b"a"),
     );
     let whole = entries(&[b"a", b"b"]);
-    refused.folder_list("cut short by a byte", &whole[..whole.len() - 1]);
+    refused.folder_list(
+        "cut short by a byte",
+        HashAlg::Sha256,
+        &whole[..whole.len() - 1],
+    );
 
     let branch = model_list.open(6, 9).unwrap().encode();
     assert_eq!(
@@ -795,16 +1047,17 @@ fn manifest() -> Json {
         forged[at] = forged[at].wrapping_add(by);
         forged
     };
-    refused.file_branch("under a count that is one more", &model, &with(7, 1));
-    refused.file_branch("at a place that is one further", &model, &with(15, 1));
-    refused.file_branch("an item with another length", &model, &with(20 + 35, 1));
-    refused.file_branch("an item with another hash", &model, &with(20, 1));
+    refused.file_branch("under an unknown hash algorithm", &model, &with(0, 1));
+    refused.file_branch("under a count that is one more", &model, &with(8, 1));
+    refused.file_branch("at a place that is one further", &model, &with(16, 1));
+    refused.file_branch("an item with another length", &model, &with(21 + 35, 1));
+    refused.file_branch("an item with another hash", &model, &with(21, 1));
     refused.file_branch(
         "a carried node with another size",
         &model,
         &with(branch.len() - 1, 1),
     );
-    let carried_at = 20 + 3 * 36;
+    let carried_at = 21 + 3 * 36;
     let carried = u16::from_be_bytes([branch[carried_at], branch[carried_at + 1]]);
     let recount = |count: u16, bytes: &[u8]| {
         let mut forged = bytes.to_vec();
@@ -824,30 +1077,49 @@ fn manifest() -> Json {
             &[&branch[..], &branch[branch.len() - 40..]].concat(),
         ),
     );
-    let mut nothing = branch[..16].to_vec();
+    let mut nothing = branch[..17].to_vec();
     nothing.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
     refused.file_branch("a branch that shows nothing", &model, &nothing);
     refused.file_branch("a branch of another file", &shard_b, &branch);
     refused.file_branch("a file's branch held against a folder", &weights, &branch);
+    refused.file_branch(
+        "a sha2-256 file branch held against a sha3-512 file",
+        &model_sha3,
+        &branch,
+    );
 
     let shown = top_list.open(2, 3).unwrap().encode();
     FolderBranch::decode(&shown).unwrap().check(&top).unwrap();
+    let mut bad_fb_alg = shown.clone();
+    bad_fb_alg[0] = 0x1e;
+    refused.folder_branch(
+        "a folder branch with unknown hash algorithm",
+        &top,
+        &bad_fb_alg,
+    );
     let mut other_kind = shown.clone();
-    other_kind[20] = 1;
+    other_kind[21] = 1;
     refused.folder_branch("a folder shown as a file", &top, &other_kind);
     let mut other_name = shown.clone();
-    other_name[20 + 43] ^= 1;
+    other_name[21 + 43] ^= 1;
     refused.folder_branch("an entry with another name", &top, &other_name);
     refused.folder_branch("a branch of another folder", &weights, &shown);
     refused.folder_branch(
+        "a sha2-256 folder branch held against a sha3-512 folder",
+        &weights_sha3,
+        &shown,
+    );
+    let mut empty_branch = vec![0; 23];
+    empty_branch[0] = HashAlg::Sha256.code();
+    refused.folder_branch(
         "an empty folder's branch for a folder that has entries",
         &top,
-        &[0; 22],
+        &empty_branch,
     );
     // A fork hashes the first name of its right half. The carried node that
     // begins the list is in no right half: it comes with no name, and every
     // other carried node comes with one.
-    let first_name_at = 20 + top_list.entries()[2].encoded_len() + 2 + 40;
+    let first_name_at = 21 + top_list.entries()[2].encoded_len() + 2 + 40;
     assert_eq!(shown[first_name_at..first_name_at + 2], [0, 0]);
     let mut named = shown.clone();
     named.splice(first_name_at..first_name_at + 2, [0, 1, b'a']);
@@ -861,7 +1133,7 @@ fn manifest() -> Json {
         .unwrap()
         .check(&top)
         .unwrap();
-    let name_at = 20 + top_list.entries()[0].encoded_len() + 2 + 40;
+    let name_at = 21 + top_list.entries()[0].encoded_len() + 2 + 40;
     let name_len = usize::from(u16::from_be_bytes([
         from_the_start[name_at],
         from_the_start[name_at + 1],
@@ -900,9 +1172,14 @@ fn manifest() -> Json {
         "a first byte that asks for nothing",
         &[&[0x3a][..], &ask[1..]].concat(),
     );
+    let mut bad_req_alg = ask.clone();
+    bad_req_alg[1] = 0x1e;
+    refused.request("a request with an unknown hash algorithm", &bad_req_alg);
+    bad_req_alg[1] = HashAlg::Sha3_512.code();
+    refused.request("a sha3-512 request with a 32-byte digest", &bad_req_alg);
     refused.request("cut short by a byte", &ask[..ask.len() - 1]);
     refused.request("a byte after its end", &[ask.clone(), vec![0]].concat());
-    let mut named = vec![0x33];
+    let mut named = vec![0x33, top.hash.alg().code()];
     named.extend_from_slice(top.hash.as_bytes());
     refused.request(
         "a name with a slash",
@@ -930,6 +1207,7 @@ fn manifest() -> Json {
     refused.frame("a chunk of no bytes", &[0x25]);
 
     let spelled = sample.root.to_text();
+    let spelled_sha3 = sample_sha3.root.to_text();
     refused.root("in capital letters", &spelled.to_uppercase());
     refused.root("a letter short", &spelled[..spelled.len() - 1]);
     refused.root("a letter more", &format!("{spelled}a"));
@@ -939,10 +1217,27 @@ fn manifest() -> Json {
         "a CID of another kind of content",
         &spelled.replacen("bafkrei", "bafybei", 1),
     );
+    refused.root(
+        "sha3-512 root in capital letters",
+        &spelled_sha3.to_uppercase(),
+    );
+    refused.root(
+        "sha3-512 root a letter short",
+        &spelled_sha3[..spelled_sha3.len() - 1],
+    );
+    refused.root("sha3-512 root a letter more", &format!("{spelled_sha3}a"));
+    refused.root(
+        "a CID with an unsupported multihash (sha2-512)",
+        &spelled_sha3.replacen("bafkriq", "bafkrig", 1),
+    );
+    refused.root(
+        "a CID with an unsupported multihash (blake3)",
+        &spelled.replacen("bafkrei", "bafkr4i", 1),
+    );
     refused.root("nothing", "");
 
     object(vec![
-        ("format", text("scionic-vectors-1")),
+        ("format", text("scionic-vectors-2")),
         (
             "bytes",
             text(
@@ -984,12 +1279,12 @@ fn the_chunking_vectors_say_what_each_file_hashes_to() {
         {
             let end = as_number(end);
             items.push(ChunkRef {
-                hash: Hash::from_hex(hash.text()).unwrap(),
+                hash: Hash::from_hex(HashAlg::Sha256, hash.text()).unwrap(),
                 length: (end - start) as u32,
             });
             start = end;
         }
-        let list = FileList::new(items).unwrap();
+        let list = FileList::new(HashAlg::Sha256, items).unwrap();
         list.check_chunking(Chunking::FastCdcV1).unwrap();
         let mut kept = Vec::new();
         for (name, value) in case.members() {

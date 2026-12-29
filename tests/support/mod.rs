@@ -4,7 +4,8 @@ pub mod json;
 pub mod oracle;
 
 use scionic_merkletree::{
-    BuildOptions, Chunking, Error, Hash, MemoryStore, Peer, Responder, Result, Root, Store, Stored,
+    BuildOptions, Chunking, Error, Hash, HashAlg, MemoryStore, Peer, Responder, Result, Root,
+    Store, Stored,
 };
 use std::collections::VecDeque;
 use std::fs;
@@ -62,7 +63,7 @@ pub fn bytes(seed: &str, length: usize) -> Vec<u8> {
         let mut message = Vec::with_capacity(seed.len() + 8);
         message.extend_from_slice(seed.as_bytes());
         message.extend_from_slice(&block.to_be_bytes());
-        out.extend_from_slice(Hash::of(&message).as_bytes());
+        out.extend_from_slice(Hash::of(HashAlg::Sha256, &message).as_bytes());
         block += 1;
     }
     out.truncate(length);
@@ -232,10 +233,16 @@ impl<F: FnMut(&[u8]) -> Vec<Vec<u8>>> Peer for ScriptedPeer<F> {
 
 /// Builds the sample folder into a new store with small chunks.
 pub fn sample_tree(name: &str) -> (TempDir, MemoryStore, Root) {
+    sample_tree_with_hash(name, HashAlg::Sha256)
+}
+
+/// Builds the sample folder into a new store with small chunks and the given
+/// hash algorithm.
+pub fn sample_tree_with_hash(name: &str, alg: HashAlg) -> (TempDir, MemoryStore, Root) {
     let temp = TempDir::new(name).unwrap();
     let folder = sample_folder(temp.path(), "sample").unwrap();
     let store = MemoryStore::new();
-    let root = scionic_merkletree::build(&store, &folder, &small_options()).unwrap();
+    let root = scionic_merkletree::build(&store, &folder, &small_options().hash(alg)).unwrap();
     (temp, store, root)
 }
 

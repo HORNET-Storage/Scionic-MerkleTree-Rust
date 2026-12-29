@@ -5,8 +5,8 @@ mod support;
 
 use scionic_merkletree::{
     build, build_with, file_of, folder_of, lookup, read_file_to_vec, record_of, verify,
-    BuildOptions, Builder, Chunking, Entry, Error, ExtraData, Kind, Links, MemoryStore, Store,
-    Stored, CHUNKING_KEY, TIMESTAMP_KEY,
+    BuildOptions, Builder, Chunking, Entry, Error, ExtraData, Hash, HashAlg, Kind, Links,
+    MemoryStore, Store, Stored, CHUNKING_KEY, TIMESTAMP_KEY,
 };
 use std::fs;
 use support::oracle;
@@ -44,73 +44,88 @@ fn the_root_is_what_the_format_says_it_is() {
     write(top.join("a.txt"), &a).unwrap();
     write(top.join("sub/b.bin"), &b).unwrap();
     write(top.join("sub/empty"), b"").unwrap();
-    let store = MemoryStore::new();
-    let root = build(&store, &top, &small_options()).unwrap();
+    for alg in [HashAlg::Sha256, HashAlg::Sha3_512] {
+        let store = MemoryStore::new();
+        let root = build(&store, &top, &small_options().hash(alg)).unwrap();
+        assert_eq!(root.alg(), alg);
+        assert!(root.to_text().starts_with(match alg {
+            HashAlg::Sha256 => "bafkrei",
+            HashAlg::Sha3_512 => "bafkriq",
+        }));
 
-    // The same tree by the rules, written out by hand.
-    let a_items = vec![oracle::Item::of(&a)];
-    let b_items: Vec<oracle::Item> = b.chunks(16).map(oracle::Item::of).collect();
-    assert_eq!(b_items.len(), 3);
-    let (a_hash, a_size) = oracle::file_hash(&a_items);
-    let (b_hash, b_size) = oracle::file_hash(&b_items);
-    let (empty_hash, _) = oracle::file_hash(&[]);
-    let sub = vec![
-        oracle::Entry::file("b.bin", b_hash, b_size),
-        oracle::Entry::file("empty", empty_hash, 0),
-    ];
-    let (sub_hash, sub_size) = oracle::folder_hash(&sub);
-    let tree = vec![
-        oracle::Entry::file("a.txt", a_hash, a_size),
-        oracle::Entry::folder("sub", sub_hash, sub_size),
-    ];
-    let (top_hash, top_size) = oracle::folder_hash(&tree);
-    assert_eq!((a_size, b_size, sub_size, top_size), (5, 40, 40, 45));
-    let list_bytes = 36
-        + 3 * 36
-        + oracle::folder_list_bytes(&sub).len() as u64
-        + oracle::folder_list_bytes(&tree).len() as u64;
-    let record = oracle::record_bytes(
-        2,
-        45,
-        &top_hash,
-        (4, 45, list_bytes),
-        &oracle::chunking_tag("fixed-16"),
-    );
+        // The same tree by the rules, written out by hand.
+        let a_items = vec![oracle::Item::of(alg, &a)];
+        let b_items: Vec<oracle::Item> = b.chunks(16).map(|c| oracle::Item::of(alg, c)).collect();
+        assert_eq!(b_items.len(), 3);
+        let (a_hash, a_size) = oracle::file_hash(alg, &a_items);
+        let (b_hash, b_size) = oracle::file_hash(alg, &b_items);
+        let (empty_hash, _) = oracle::file_hash(alg, &[]);
+        let sub = vec![
+            oracle::Entry::file("b.bin", b_hash.clone(), b_size),
+            oracle::Entry::file("empty", empty_hash.clone(), 0),
+        ];
+        let (sub_hash, sub_size) = oracle::folder_hash(alg, &sub);
+        let tree = vec![
+            oracle::Entry::file("a.txt", a_hash, a_size),
+            oracle::Entry::folder("sub", sub_hash.clone(), sub_size),
+        ];
+        let (top_hash, top_size) = oracle::folder_hash(alg, &tree);
+        assert_eq!((a_size, b_size, sub_size, top_size), (5, 40, 40, 45));
+        let item_bytes = alg.list_item_bytes() as u64;
+        let list_bytes = item_bytes
+            + 3 * item_bytes
+            + oracle::folder_list_bytes(&sub).len() as u64
+            + oracle::folder_list_bytes(&tree).len() as u64;
+        let record = oracle::record_bytes(
+            alg,
+            2,
+            45,
+            &top_hash,
+            (4, 45, list_bytes),
+            &oracle::chunking_tag("fixed-16"),
+        );
 
-    assert_eq!(*root.as_hash().as_bytes(), oracle::sha(&[&record]));
-    let kept = |kind, hash: &oracle::H| {
-        store
-            .get(kind, &scionic_merkletree::Hash::from_bytes(*hash))
-            .unwrap()
-            .map(|bytes| bytes.to_vec())
-    };
+        assert_eq!(root.as_hash().as_bytes(), oracle::digest(alg, &[&record]));
+        let kept = |kind, hash: &[u8]| {
+            store
+                .get(kind, &Hash::from_slice(alg, hash).unwrap())
+                .unwrap()
+                .map(|bytes| bytes.to_vec())
+        };
+        assert_eq!(
+            kept(Stored::Record, root.as_hash().as_bytes()),
+            Some(record)
+        );
+        assert_eq!(
+            kept(Stored::FolderList, &top_hash),
+            Some(oracle::folder_list_bytes(&tree))
+        );
+        assert_eq!(
+            kept(Stored::FolderList, &sub_hash),
+            Some(oracle::folder_list_bytes(&sub))
+        );
+        assert_eq!(
+            kept(Stored::FileList, &b_hash),
+            Some(oracle::file_list_bytes(&b_items))
+        );
+        assert_eq!(kept(Stored::FileList, &empty_hash), Some(Vec::new()));
+        assert_eq!(
+            kept(Stored::Chunk, &b_items[2].hash),
+            Some(b[32..].to_vec())
+        );
+        assert_eq!(kept(Stored::Chunk, &a_items[0].hash), Some(a.clone()));
+    }
+    // A SHA-256 chunk's hash is the plain SHA-256 of its bytes.
     assert_eq!(
-        kept(Stored::Record, root.as_hash().as_bytes()),
-        Some(record)
-    );
-    assert_eq!(
-        kept(Stored::FolderList, &top_hash),
-        Some(oracle::folder_list_bytes(&tree))
-    );
-    assert_eq!(
-        kept(Stored::FolderList, &sub_hash),
-        Some(oracle::folder_list_bytes(&sub))
-    );
-    assert_eq!(
-        kept(Stored::FileList, &b_hash),
-        Some(oracle::file_list_bytes(&b_items))
-    );
-    assert_eq!(kept(Stored::FileList, &empty_hash), Some(Vec::new()));
-    assert_eq!(
-        kept(Stored::Chunk, &b_items[2].hash),
-        Some(b[32..].to_vec())
-    );
-    // A chunk's hash is the plain SHA-256 of its bytes.
-    assert_eq!(
-        scionic_merkletree::Hash::of(&a).to_hex(),
+        Hash::of(HashAlg::Sha256, &a).to_hex(),
         "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
     );
-    assert_eq!(kept(Stored::Chunk, &a_items[0].hash), Some(a));
+    // And a SHA3-512 chunk's hash is the plain SHA3-512 of its bytes.
+    assert_eq!(
+        Hash::of(HashAlg::Sha3_512, &a).to_hex(),
+        "75d527c368f2efe848ecf6b073a36767800805e9eef2b1857d5f984f036eb6df\
+         891d75f72d9b154518c1cd58835286d1da9a38deba3de98b5a53e5ed78a84976"
+    );
 }
 
 #[test]
@@ -437,7 +452,7 @@ fn a_link_is_never_followed() {
     let root = build(&store, &folder, &small_options().links(Links::Skip)).unwrap();
     assert!(lookup(&store, &root, "link.txt").unwrap().is_none());
     assert!(lookup(&store, &root, "inside.txt").unwrap().is_some());
-    let secret = scionic_merkletree::Hash::of(b"not part of the folder");
+    let secret = Hash::of(HashAlg::Sha256, b"not part of the folder");
     assert!(!store.has(Stored::Chunk, &secret).unwrap());
 }
 

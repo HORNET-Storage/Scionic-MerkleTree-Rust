@@ -3,13 +3,15 @@
 mod support;
 
 use scionic_merkletree::{
-    fetch, lookup, record_of, serve, verify, Builder, Entry, Error, ExtraData, MemoryStore, Peer,
-    Remote, Request, Result, Root, StreamPeer, MAX_RECORD_BYTES, MAX_REQUEST_BYTES,
-    REQUESTS_AHEAD_BYTES,
+    fetch, lookup, record_of, serve, verify, Builder, Entry, Error, ExtraData, HashAlg,
+    MemoryStore, Peer, Remote, Request, Result, Root, StreamPeer, MAX_RECORD_BYTES,
+    MAX_REQUEST_BYTES, REQUESTS_AHEAD_BYTES,
 };
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
-use support::{bytes, contents, pipe, sample_tree, small_chunks, PipeReader, PipeWriter};
+use support::{
+    bytes, contents, pipe, sample_tree, sample_tree_with_hash, small_chunks, PipeReader, PipeWriter,
+};
 
 /// Counts what a client sends between one flush and the next.
 struct Flights<W> {
@@ -142,11 +144,11 @@ fn requests_are_sent_ahead_of_their_answers_and_never_too_far() {
 
     // 1 record, 1 folder, 150 lists and 150 requests for chunks.
     let sent: usize = flights.iter().sum();
-    assert_eq!(sent, (33 + 4) * 152 + (45 + 4) * 150);
+    assert_eq!(sent, (34 + 4) * 152 + (46 + 4) * 150);
     assert!(flights.iter().all(|flight| *flight <= REQUESTS_AHEAD_BYTES));
-    // 64 requests for lists take 2,368 bytes, so a round goes out in two
-    // flights, and the first holds as many requests as fit.
-    assert!(flights.contains(&(55 * 37)), "{flights:?}");
+    // 64 requests for lists take 2,432 bytes, so a round goes out in two
+    // flights, and the first holds as many requests as fit (53 * 38 = 2,014).
+    assert!(flights.contains(&(53 * 38)), "{flights:?}");
     assert!(flights.len() < 30, "{flights:?}");
 }
 
@@ -165,7 +167,7 @@ fn framed(bytes: &[u8]) -> Vec<u8> {
 fn an_answer_is_its_frames_and_then_a_length_of_zero() {
     let (_temp, source, root) = sample_tree("stream-bytes");
     let record = record_of(&source, &root).unwrap().encode();
-    let unknown = Root::of_record(b"nobody holds this");
+    let unknown = Root::of_record(HashAlg::Sha256, b"nobody holds this");
 
     // Nothing asked, nothing answered.
     let (result, answers) = served(&source, &[]);
@@ -251,4 +253,26 @@ fn a_connection_that_an_answer_left_half_read_is_not_used_again() {
     });
     served.unwrap();
     assert_eq!(frames, 3);
+}
+
+#[test]
+fn a_sha3_512_tree_is_fetched_and_read_over_a_connection() {
+    let (_temp, source, root) = sample_tree_with_hash("stream-sha3", HashAlg::Sha3_512);
+    let dest = MemoryStore::new();
+    let (summary, served, _) = connected(&source, REQUESTS_AHEAD_BYTES, 7, |peer| {
+        fetch(&dest, &root, peer)
+    });
+    served.unwrap();
+    assert_eq!(summary.unwrap(), verify(&dest, &root).unwrap());
+    assert_eq!(contents(&dest), contents(&source));
+
+    let content = bytes("model", 1_000);
+    let ((), served, _) = connected(&source, REQUESTS_AHEAD_BYTES, 7, |peer| {
+        let mut remote = Remote::open(peer, &root).unwrap();
+        let model = remote.lookup("weights/model.bin").unwrap().unwrap();
+        let mut out = Vec::new();
+        remote.read(&model.target(), 100, 333, &mut out).unwrap();
+        assert_eq!(out, &content[100..433]);
+    });
+    served.unwrap();
 }

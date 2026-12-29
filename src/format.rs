@@ -17,9 +17,9 @@
 //! could be written in two ways are read in one way only.
 
 use crate::fastcdc::{FASTCDC_MAX_SIZE, FASTCDC_MIN_SIZE};
-use crate::hash::{Hash, Root};
+use crate::hash::{Hash, HashAlg, Root, MAX_DIGEST_BYTES};
 use crate::tree::{
-    check_branch, check_lookup, top_of, Carried, Leaf, ListKind, ListTree, Node, EMPTY_LIST,
+    check_branch, check_lookup, empty_list, top_of, Carried, Leaf, ListKind, ListTree, Node,
     MAX_LIST_ITEMS,
 };
 use crate::{Error, Result};
@@ -29,8 +29,9 @@ use std::sync::Arc;
 
 /// The most bytes a chunk may hold: 8 MiB.
 pub const MAX_CHUNK_BYTES: usize = FASTCDC_MAX_SIZE;
-/// How many bytes one item of a file's list takes: a hash and a length.
-pub const LIST_ITEM_BYTES: usize = 36;
+/// The most bytes one item of a file's list takes across supported hash
+/// algorithms: a 64-byte hash and a 4-byte length.
+pub const MAX_LIST_ITEM_BYTES: usize = MAX_DIGEST_BYTES + 4;
 /// The most bytes a name may hold.
 pub const MAX_NAME_BYTES: usize = 255;
 /// The most values a set of extra data may hold.
@@ -47,12 +48,13 @@ pub const MAX_CARRIED_NODES: usize = 80;
 /// 32 values that are as long as they can be.
 pub const MAX_EXTRA_BYTES: usize =
     2 + MAX_EXTRA_VALUES * (4 + MAX_EXTRA_NAME_BYTES + MAX_EXTRA_VALUE_BYTES);
-/// The most bytes a record may take: its fixed part, and extra data that is
-/// as full as it can be.
-pub const MAX_RECORD_BYTES: usize = 66 + MAX_EXTRA_BYTES;
-/// The most bytes a folder's entry may take: its fixed part, the longest
-/// name, and extra data that is as full as it can be.
-pub const MAX_ENTRY_BYTES: usize = 43 + MAX_NAME_BYTES + MAX_EXTRA_BYTES;
+/// The most bytes a record may take across supported hash algorithms: its
+/// fixed part (for SHA3-512), and extra data that is as full as it can be.
+pub const MAX_RECORD_BYTES: usize = HashAlg::Sha3_512.max_record_bytes();
+/// The most bytes a folder's entry may take across supported hash algorithms:
+/// its fixed part (for SHA3-512), the longest name, and extra data that is as
+/// full as it can be.
+pub const MAX_ENTRY_BYTES: usize = HashAlg::Sha3_512.max_entry_bytes();
 /// The extra value of a record that says how the tree's files were chunked.
 pub const CHUNKING_KEY: &str = "chunking";
 /// The extra value of a record that says when the tree was built.
@@ -117,8 +119,18 @@ impl<'a> Reader<'a> {
         Ok(u64::from_be_bytes(self.array()?))
     }
 
-    pub(crate) fn hash(&mut self) -> Result<Hash> {
-        Ok(Hash::from_bytes(self.array()?))
+    pub(crate) fn alg(&mut self) -> Result<HashAlg> {
+        let code = self.u8()?;
+        HashAlg::from_code(code).ok_or_else(|| invalid("an unknown hash algorithm"))
+    }
+
+    pub(crate) fn hash(&mut self, alg: HashAlg) -> Result<Hash> {
+        Hash::from_slice(alg, self.take(alg.digest_len())?)
+    }
+
+    pub(crate) fn tagged_hash(&mut self) -> Result<Hash> {
+        let alg = self.alg()?;
+        self.hash(alg)
     }
 
     pub(crate) fn remaining(&self) -> usize {
@@ -173,6 +185,11 @@ pub struct Target {
 }
 
 impl Target {
+    /// The hash algorithm used by this target.
+    pub const fn alg(&self) -> HashAlg {
+        self.hash.alg()
+    }
+
     pub(crate) fn require(&self, kind: Kind) -> Result<()> {
         if self.kind == kind {
             Ok(())
@@ -181,6 +198,14 @@ impl Target {
                 Kind::File => "a folder was given where a file is needed",
                 Kind::Folder => "a file was given where a folder is needed",
             }))
+        }
+    }
+
+    pub(crate) fn require_alg(&self, alg: HashAlg) -> Result<()> {
+        if self.hash.alg() == alg {
+            Ok(())
+        } else {
+            Err(invalid("a target uses another hash algorithm"))
         }
     }
 }
@@ -328,14 +353,20 @@ pub struct ChunkRef {
 }
 
 impl ChunkRef {
-    /// The item for a chunk with these bytes. A chunk holds 1 byte to 8 MiB.
-    pub fn of(bytes: &[u8]) -> Result<Self> {
+    /// The item for a chunk with these bytes, hashed with `alg`. A chunk holds
+    /// 1 byte to 8 MiB.
+    pub fn of(alg: HashAlg, bytes: &[u8]) -> Result<Self> {
         let item = Self {
-            hash: Hash::of(bytes),
+            hash: Hash::of(alg, bytes),
             length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
         };
         item.check()?;
         Ok(item)
+    }
+
+    /// The hash algorithm of this chunk item.
+    pub const fn alg(&self) -> HashAlg {
+        self.hash.alg()
     }
 
     fn check(&self) -> Result<()> {
@@ -348,7 +379,8 @@ impl ChunkRef {
     /// Whether `bytes` are the chunk this item names: of its length, and
     /// with its hash.
     pub fn matches(&self, bytes: &[u8]) -> bool {
-        bytes.len() as u64 == u64::from(self.length) && Hash::of(bytes) == self.hash
+        bytes.len() as u64 == u64::from(self.length)
+            && Hash::of(self.hash.alg(), bytes) == self.hash
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
@@ -356,9 +388,9 @@ impl ChunkRef {
         out.extend_from_slice(&self.length.to_be_bytes());
     }
 
-    fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    fn decode(reader: &mut Reader<'_>, alg: HashAlg) -> Result<Self> {
         let item = Self {
-            hash: reader.hash()?,
+            hash: reader.hash(alg)?,
             length: reader.u32()?,
         };
         item.check()?;
@@ -366,13 +398,15 @@ impl ChunkRef {
     }
 
     /// The item's leaf in its file's tree.
-    pub(crate) fn leaf(&self) -> Node {
-        let mut bytes = [0_u8; 1 + LIST_ITEM_BYTES];
+    pub fn leaf(&self) -> Node {
+        let alg = self.hash.alg();
+        let digest_len = alg.digest_len();
+        let mut bytes = [0_u8; 1 + MAX_LIST_ITEM_BYTES];
         bytes[0] = FILE_LEAF_MARK;
-        bytes[1..33].copy_from_slice(self.hash.as_bytes());
-        bytes[33..].copy_from_slice(&self.length.to_be_bytes());
+        bytes[1..1 + digest_len].copy_from_slice(self.hash.as_bytes());
+        bytes[1 + digest_len..1 + digest_len + 4].copy_from_slice(&self.length.to_be_bytes());
         Node {
-            hash: Hash::of(&bytes),
+            hash: Hash::of(alg, &bytes[..1 + digest_len + 4]),
             size: u64::from(self.length),
         }
     }
@@ -414,6 +448,11 @@ impl Entry {
         &self.target.hash
     }
 
+    /// The hash algorithm of the target under this entry.
+    pub const fn alg(&self) -> HashAlg {
+        self.target.hash.alg()
+    }
+
     /// The file or folder under this entry.
     pub fn target(&self) -> Target {
         self.target
@@ -425,7 +464,7 @@ impl Entry {
 
     /// How many bytes the entry takes in its folder's list.
     pub fn encoded_len(&self) -> usize {
-        1 + 8 + 32 + 2 + self.name.len() + self.extra.encoded_len()
+        1 + 8 + self.target.hash.digest_len() + 2 + self.name.len() + self.extra.encoded_len()
     }
 
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
@@ -437,10 +476,10 @@ impl Entry {
         self.extra.encode_into(out);
     }
 
-    pub(crate) fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn decode(reader: &mut Reader<'_>, alg: HashAlg) -> Result<Self> {
         let kind = Kind::from_byte(reader.u8()?)?;
         let size = reader.u64()?;
-        let hash = reader.hash()?;
+        let hash = reader.hash(alg)?;
         let name_len = usize::from(reader.u16()?);
         let name = std::str::from_utf8(reader.take(name_len)?)
             .map_err(|_| invalid("a name is not UTF-8"))?;
@@ -454,24 +493,26 @@ impl Entry {
     }
 
     /// The entry's leaf in its folder's tree.
-    pub(crate) fn leaf(&self) -> Node {
+    pub fn leaf(&self) -> Node {
         let mut bytes = Vec::with_capacity(1 + self.encoded_len());
         bytes.push(FOLDER_LEAF_MARK);
         self.encode_into(&mut bytes);
         Node {
-            hash: Hash::of(&bytes),
+            hash: Hash::of(self.target.hash.alg(), &bytes),
             size: self.target.size,
         }
     }
 }
 
 fn owner_hash(mark: u8, count: u64, size: u64, list: &Hash) -> Hash {
-    let mut bytes = [0_u8; 49];
+    let alg = list.alg();
+    let digest_len = alg.digest_len();
+    let mut bytes = [0_u8; 17 + MAX_DIGEST_BYTES];
     bytes[0] = mark;
     bytes[1..9].copy_from_slice(&count.to_be_bytes());
     bytes[9..17].copy_from_slice(&size.to_be_bytes());
-    bytes[17..].copy_from_slice(list.as_bytes());
-    Hash::of(&bytes)
+    bytes[17..17 + digest_len].copy_from_slice(list.as_bytes());
+    Hash::of(alg, &bytes[..17 + digest_len])
 }
 
 /// The hash of a file with `count` chunks and `size` bytes, whose list's tree
@@ -488,6 +529,7 @@ pub fn folder_hash(count: u64, size: u64, list: &Hash) -> Hash {
 
 /// Holds a rebuilt top against the file or folder it should be the top of.
 fn confirm(target: &Target, count: u64, top: Node) -> Result<()> {
+    target.require_alg(top.hash.alg())?;
     let (what, hash) = match target.kind {
         Kind::File => ("a file's list", file_hash(count, top.size, &top.hash)),
         Kind::Folder => ("a folder's list", folder_hash(count, top.size, &top.hash)),
@@ -614,51 +656,62 @@ impl Chunking {
 /// A file: the list of its chunks, in the file's order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileList {
+    alg: HashAlg,
     items: Vec<ChunkRef>,
     size: u64,
     hash: Hash,
 }
 
 impl FileList {
-    /// The file with these chunks, in this order. A chunk that occurs twice
-    /// is listed twice. No chunks at all is the empty file.
-    pub fn new(items: Vec<ChunkRef>) -> Result<Self> {
+    /// The file with these chunks, in this order, hashed with `alg`. A chunk
+    /// that occurs twice is listed twice. No chunks at all is the empty file.
+    pub fn new(alg: HashAlg, items: Vec<ChunkRef>) -> Result<Self> {
         let mut leaves = Vec::with_capacity(items.len());
         for item in &items {
+            if item.hash.alg() != alg {
+                return Err(invalid("a chunk uses another hash algorithm than its file"));
+            }
             item.check()?;
             leaves.push(Leaf {
                 node: item.leaf(),
                 name: &[],
             });
         }
-        let top = top_of(ListKind::File, &leaves)?;
+        let top = top_of(alg, ListKind::File, &leaves)?;
         Ok(Self {
+            alg,
             hash: file_hash(items.len() as u64, top.size, &top.hash),
             size: top.size,
             items,
         })
     }
 
-    /// Reads the items of a whole list: 36 bytes for each chunk.
-    fn items_of(bytes: &[u8]) -> Result<Vec<ChunkRef>> {
-        if bytes.len() % LIST_ITEM_BYTES != 0 {
+    /// Reads the items of a whole list: `alg.list_item_bytes()` bytes for each chunk.
+    fn items_of(alg: HashAlg, bytes: &[u8]) -> Result<Vec<ChunkRef>> {
+        let item_bytes = alg.list_item_bytes();
+        if bytes.len() % item_bytes != 0 {
             return Err(invalid("a file's list is not a whole number of items"));
         }
         let mut reader = Reader::new(bytes, "a file's list");
-        let mut items = Vec::with_capacity(bytes.len() / LIST_ITEM_BYTES);
+        let mut items = Vec::with_capacity(bytes.len() / item_bytes);
         while !reader.is_empty() {
-            items.push(ChunkRef::decode(&mut reader)?);
+            items.push(ChunkRef::decode(&mut reader, alg)?);
         }
         Ok(items)
     }
 
-    /// Reads a whole list: 36 bytes for each chunk.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        Self::new(Self::items_of(bytes)?)
+    /// Reads a whole list: `alg.list_item_bytes()` bytes for each chunk.
+    pub fn decode(alg: HashAlg, bytes: &[u8]) -> Result<Self> {
+        Self::new(alg, Self::items_of(alg, bytes)?)
+    }
+
+    /// The hash algorithm used by this file list.
+    pub const fn alg(&self) -> HashAlg {
+        self.alg
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.items.len() * LIST_ITEM_BYTES);
+        let mut out = Vec::with_capacity(self.items.len() * self.alg.list_item_bytes());
         for item in &self.items {
             item.encode_into(&mut out);
         }
@@ -695,7 +748,7 @@ impl FileList {
 
     /// How many bytes the list takes.
     pub fn encoded_len(&self) -> u64 {
-        self.items.len() as u64 * LIST_ITEM_BYTES as u64
+        self.items.len() as u64 * self.alg.list_item_bytes() as u64
     }
 
     /// Whether every chunk has a length that `chunking` gives.
@@ -721,13 +774,14 @@ impl FileList {
     /// Shows chunks `start` up to, not including, `end`. This hashes the
     /// whole list each time: keep an [`OpenFile`] to show many parts.
     pub fn open(&self, start: u64, end: u64) -> Result<FileBranch> {
-        let tree = ListTree::build(ListKind::File, &self.leaves())?;
+        let tree = ListTree::build(self.alg, ListKind::File, &self.leaves())?;
         self.open_with(&tree, start, end)
     }
 
     fn open_with(&self, tree: &ListTree, start: u64, end: u64) -> Result<FileBranch> {
         let carried = tree.open(start, end)?;
         Ok(FileBranch {
+            alg: self.alg,
             count: self.count(),
             start,
             items: self.items[start as usize..end as usize].to_vec(),
@@ -753,14 +807,14 @@ impl OpenFile {
 
     /// As [`OpenFile::new`], for a list that others hold too.
     pub fn shared(list: Arc<FileList>) -> Result<Self> {
-        let tree = ListTree::build(ListKind::File, &list.leaves())?;
+        let tree = ListTree::build(list.alg, ListKind::File, &list.leaves())?;
         Ok(Self::with_tree(list, tree))
     }
 
     /// Reads a whole list as [`FileList::decode`] does, and keeps its tree.
     /// The list is hashed once for both.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let items = FileList::items_of(bytes)?;
+    pub fn decode(alg: HashAlg, bytes: &[u8]) -> Result<Self> {
+        let items = FileList::items_of(alg, bytes)?;
         let leaves: Vec<Leaf<'static>> = items
             .iter()
             .map(|item| Leaf {
@@ -768,14 +822,20 @@ impl OpenFile {
                 name: &[],
             })
             .collect();
-        let tree = ListTree::build(ListKind::File, &leaves)?;
+        let tree = ListTree::build(alg, ListKind::File, &leaves)?;
         let top = tree.top()?;
         let list = FileList {
+            alg,
             hash: file_hash(items.len() as u64, top.size, &top.hash),
             size: top.size,
             items,
         };
         Ok(Self::with_tree(Arc::new(list), tree))
+    }
+
+    /// The hash algorithm used by this file.
+    pub fn alg(&self) -> HashAlg {
+        self.list.alg
     }
 
     fn with_tree(list: Arc<FileList>, tree: ListTree) -> Self {
@@ -832,6 +892,7 @@ impl OpenFile {
 /// A branch of a file's list, with the nodes that stand for the rest of it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileBranch {
+    alg: HashAlg,
     count: u64,
     start: u64,
     items: Vec<ChunkRef>,
@@ -839,6 +900,11 @@ pub struct FileBranch {
 }
 
 impl FileBranch {
+    /// The hash algorithm used by this branch.
+    pub const fn alg(&self) -> HashAlg {
+        self.alg
+    }
+
     /// How many chunks the whole file is said to have.
     pub fn count(&self) -> u64 {
         self.count
@@ -854,8 +920,11 @@ impl FileBranch {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(22 + self.items.len() * LIST_ITEM_BYTES + self.carried.len() * 40);
+        let carried_bytes = self.alg.digest_len() + 8;
+        let mut out = Vec::with_capacity(
+            23 + self.items.len() * self.alg.list_item_bytes() + self.carried.len() * carried_bytes,
+        );
+        out.push(self.alg.code());
         out.extend_from_slice(&self.count.to_be_bytes());
         out.extend_from_slice(&self.start.to_be_bytes());
         out.extend_from_slice(&(self.items.len() as u32).to_be_bytes());
@@ -872,21 +941,22 @@ impl FileBranch {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut reader = Reader::new(bytes, "a branch of a file's list");
+        let alg = reader.alg()?;
         let (count, start, shown) = branch_header(&mut reader)?;
-        if shown == 0 || reader.remaining() / LIST_ITEM_BYTES < shown {
+        if shown == 0 || reader.remaining() / alg.list_item_bytes() < shown {
             return Err(invalid(
                 "a branch of a file's list is cut short, or shows nothing",
             ));
         }
         let mut items = Vec::with_capacity(shown);
         for _ in 0..shown {
-            items.push(ChunkRef::decode(&mut reader)?);
+            items.push(ChunkRef::decode(&mut reader, alg)?);
         }
         let mut carried = Vec::new();
         for _ in 0..carried_count(&mut reader)? {
             carried.push(Carried {
                 node: Node {
-                    hash: reader.hash()?,
+                    hash: reader.hash(alg)?,
                     size: reader.u64()?,
                 },
                 first_name: Vec::new(),
@@ -894,6 +964,7 @@ impl FileBranch {
         }
         reader.finish()?;
         Ok(Self {
+            alg,
             count,
             start,
             items,
@@ -906,6 +977,7 @@ impl FileBranch {
     /// the chunks' lengths are held to it too.
     pub fn check(&self, file: &Target, chunking: Option<Chunking>) -> Result<u64> {
         file.require(Kind::File)?;
+        file.require_alg(self.alg)?;
         if let Some(chunking) = chunking {
             chunking.check_count(file.size, self.count)?;
             for (place, item) in (self.start..).zip(&self.items) {
@@ -921,6 +993,7 @@ impl FileBranch {
             })
             .collect();
         let shown = check_branch(
+            self.alg,
             ListKind::File,
             self.count,
             self.start,
@@ -958,6 +1031,7 @@ fn carried_count(reader: &mut Reader<'_>) -> Result<usize> {
 /// A folder: the list of its entries, sorted by name, with no name twice.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FolderList {
+    alg: HashAlg,
     entries: Vec<Entry>,
     size: u64,
     hash: Hash,
@@ -965,9 +1039,17 @@ pub struct FolderList {
 }
 
 impl FolderList {
-    /// The folder with these entries. They must be in the order of their
-    /// names' bytes, with no name twice. No entries is the empty folder.
-    pub fn new(entries: Vec<Entry>) -> Result<Self> {
+    /// The folder with these entries, hashed with `alg`. They must be in the
+    /// order of their names' bytes, with no name twice. No entries is the
+    /// empty folder.
+    pub fn new(alg: HashAlg, entries: Vec<Entry>) -> Result<Self> {
+        for entry in &entries {
+            if entry.hash().alg() != alg {
+                return Err(invalid(
+                    "an entry uses another hash algorithm than its folder",
+                ));
+            }
+        }
         let leaves: Vec<Leaf<'_>> = entries
             .iter()
             .map(|entry| Leaf {
@@ -975,9 +1057,10 @@ impl FolderList {
                 name: entry.name.as_bytes(),
             })
             .collect();
-        let top = top_of(ListKind::Folder, &leaves)?;
+        let top = top_of(alg, ListKind::Folder, &leaves)?;
         let encoded_len = entries.iter().map(|entry| entry.encoded_len() as u64).sum();
         Ok(Self {
+            alg,
             hash: folder_hash(entries.len() as u64, top.size, &top.hash),
             size: top.size,
             encoded_len,
@@ -986,18 +1069,23 @@ impl FolderList {
     }
 
     /// Reads the entries of a whole list, one after another.
-    fn entries_of(bytes: &[u8]) -> Result<Vec<Entry>> {
+    fn entries_of(alg: HashAlg, bytes: &[u8]) -> Result<Vec<Entry>> {
         let mut reader = Reader::new(bytes, "a folder's list");
         let mut entries = Vec::new();
         while !reader.is_empty() {
-            entries.push(Entry::decode(&mut reader)?);
+            entries.push(Entry::decode(&mut reader, alg)?);
         }
         Ok(entries)
     }
 
     /// Reads a whole list: its entries, one after another.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        Self::new(Self::entries_of(bytes)?)
+    pub fn decode(alg: HashAlg, bytes: &[u8]) -> Result<Self> {
+        Self::new(alg, Self::entries_of(alg, bytes)?)
+    }
+
+    /// The hash algorithm used by this folder list.
+    pub const fn alg(&self) -> HashAlg {
+        self.alg
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1075,20 +1163,21 @@ impl FolderList {
     /// Shows entries `start` up to, not including, `end`. This hashes the
     /// whole list each time: keep an [`OpenFolder`] to show many parts.
     pub fn open(&self, start: u64, end: u64) -> Result<FolderBranch> {
-        let tree = ListTree::build(ListKind::Folder, &self.leaves())?;
+        let tree = ListTree::build(self.alg, ListKind::Folder, &self.leaves())?;
         self.open_with(&tree, start, end)
     }
 
     /// Shows the entry at the one place where `name` can be. It answers
     /// whether the folder has the name, whichever way the answer falls.
     pub fn open_name(&self, name: &str) -> Result<FolderBranch> {
-        let tree = ListTree::build(ListKind::Folder, &self.leaves())?;
+        let tree = ListTree::build(self.alg, ListKind::Folder, &self.leaves())?;
         self.open_name_with(&tree, name)
     }
 
     fn open_with(&self, tree: &ListTree, start: u64, end: u64) -> Result<FolderBranch> {
         let carried = tree.open(start, end)?;
         Ok(FolderBranch {
+            alg: self.alg,
             count: self.count(),
             start,
             entries: self.entries[start as usize..end as usize].to_vec(),
@@ -1100,12 +1189,7 @@ impl FolderList {
         check_name(name)?;
         match self.place_of(name) {
             Some(place) => self.open_with(tree, place, place + 1),
-            None => Ok(FolderBranch {
-                count: 0,
-                start: 0,
-                entries: Vec::new(),
-                carried: Vec::new(),
-            }),
+            None => Ok(FolderBranch::empty(self.alg)),
         }
     }
 }
@@ -1119,14 +1203,14 @@ pub struct OpenFolder {
 
 impl OpenFolder {
     pub fn new(list: FolderList) -> Result<Self> {
-        let tree = ListTree::build(ListKind::Folder, &list.leaves())?;
+        let tree = ListTree::build(list.alg, ListKind::Folder, &list.leaves())?;
         Ok(Self { list, tree })
     }
 
     /// Reads a whole list as [`FolderList::decode`] does, and keeps its tree.
     /// The list is hashed once for both.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let entries = FolderList::entries_of(bytes)?;
+    pub fn decode(alg: HashAlg, bytes: &[u8]) -> Result<Self> {
+        let entries = FolderList::entries_of(alg, bytes)?;
         let leaves: Vec<Leaf<'_>> = entries
             .iter()
             .map(|entry| Leaf {
@@ -1134,17 +1218,23 @@ impl OpenFolder {
                 name: entry.name.as_bytes(),
             })
             .collect();
-        let tree = ListTree::build(ListKind::Folder, &leaves)?;
+        let tree = ListTree::build(alg, ListKind::Folder, &leaves)?;
         let top = tree.top()?;
         drop(leaves);
         let encoded_len = entries.iter().map(|entry| entry.encoded_len() as u64).sum();
         let list = FolderList {
+            alg,
             hash: folder_hash(entries.len() as u64, top.size, &top.hash),
             size: top.size,
             encoded_len,
             entries,
         };
         Ok(Self { list, tree })
+    }
+
+    /// The hash algorithm used by this folder.
+    pub fn alg(&self) -> HashAlg {
+        self.list.alg
     }
 
     pub fn list(&self) -> &FolderList {
@@ -1166,6 +1256,7 @@ impl OpenFolder {
 /// A branch of an empty folder shows nothing, and carries nothing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FolderBranch {
+    alg: HashAlg,
     count: u64,
     start: u64,
     entries: Vec<Entry>,
@@ -1174,13 +1265,19 @@ pub struct FolderBranch {
 
 impl FolderBranch {
     /// The branch of an empty folder: it shows nothing, and carries nothing.
-    pub(crate) fn empty() -> Self {
+    pub(crate) fn empty(alg: HashAlg) -> Self {
         Self {
+            alg,
             count: 0,
             start: 0,
             entries: Vec::new(),
             carried: Vec::new(),
         }
+    }
+
+    /// The hash algorithm used by this branch.
+    pub const fn alg(&self) -> HashAlg {
+        self.alg
     }
 
     /// How many entries the whole folder is said to have.
@@ -1199,6 +1296,7 @@ impl FolderBranch {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        out.push(self.alg.code());
         out.extend_from_slice(&self.count.to_be_bytes());
         out.extend_from_slice(&self.start.to_be_bytes());
         out.extend_from_slice(&(self.entries.len() as u32).to_be_bytes());
@@ -1217,22 +1315,22 @@ impl FolderBranch {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut reader = Reader::new(bytes, "a branch of a folder's list");
+        let alg = reader.alg()?;
         let (count, start, shown) = branch_header(&mut reader)?;
         if (shown == 0) != (count == 0) {
             return Err(invalid("a branch of a folder's list shows nothing"));
         }
-        // An entry takes 45 bytes at least, so a count is held to the bytes.
-        if reader.remaining() / 45 < shown {
+        if reader.remaining() / alg.min_entry_bytes() < shown {
             return Err(invalid("a branch of a folder's list is cut short"));
         }
         let mut entries = Vec::with_capacity(shown);
         for _ in 0..shown {
-            entries.push(Entry::decode(&mut reader)?);
+            entries.push(Entry::decode(&mut reader, alg)?);
         }
         let mut carried = Vec::new();
         for index in 0..carried_count(&mut reader)? {
             let node = Node {
-                hash: reader.hash()?,
+                hash: reader.hash(alg)?,
                 size: reader.u64()?,
             };
             let name_len = usize::from(reader.u16()?);
@@ -1260,6 +1358,7 @@ impl FolderBranch {
             return Err(invalid("a branch of an empty folder carries nodes"));
         }
         Ok(Self {
+            alg,
             count,
             start,
             entries,
@@ -1282,13 +1381,15 @@ impl FolderBranch {
     /// search for its name ends.
     pub fn check(&self, folder: &Target) -> Result<()> {
         folder.require(Kind::Folder)?;
+        folder.require_alg(self.alg)?;
         if self.count == 0 {
             if !self.entries.is_empty() || !self.carried.is_empty() || self.start != 0 {
                 return Err(invalid("a branch of an empty folder shows something"));
             }
-            return confirm(folder, 0, EMPTY_LIST);
+            return confirm(folder, 0, empty_list(self.alg));
         }
         let shown = check_branch(
+            self.alg,
             ListKind::Folder,
             self.count,
             self.start,
@@ -1305,6 +1406,7 @@ impl FolderBranch {
     pub fn check_name(&self, folder: &Target, name: &str) -> Result<Option<&Entry>> {
         check_name(name)?;
         folder.require(Kind::Folder)?;
+        folder.require_alg(self.alg)?;
         if self.count == 0 {
             self.check(folder)?;
             return Ok(None);
@@ -1316,8 +1418,14 @@ impl FolderBranch {
             node: entry.leaf(),
             name: entry.name.as_bytes(),
         };
-        let (shown, present) =
-            check_lookup(self.count, self.start, leaf, name.as_bytes(), &self.carried)?;
+        let (shown, present) = check_lookup(
+            self.alg,
+            self.count,
+            self.start,
+            leaf,
+            name.as_bytes(),
+            &self.carried,
+        )?;
         confirm(folder, self.count, shown.top)?;
         Ok(present.then_some(entry))
     }
@@ -1371,9 +1479,10 @@ impl Record {
         if reader.u8()? != RECORD_MARK {
             return Err(invalid("a record does not start with its mark"));
         }
+        let alg = reader.alg()?;
         let kind = Kind::from_byte(reader.u8()?)?;
         let size = reader.u64()?;
-        let hash = reader.hash()?;
+        let hash = reader.hash(alg)?;
         let totals = Totals {
             chunks: reader.u64()?,
             chunk_bytes: reader.u64()?,
@@ -1397,8 +1506,10 @@ impl Record {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(66 + self.extra.encoded_len());
+        let alg = self.alg();
+        let mut out = Vec::with_capacity(alg.record_fixed_bytes() + self.extra.encoded_len());
         out.push(RECORD_MARK);
+        out.push(alg.code());
         out.push(self.top.kind.byte());
         out.extend_from_slice(&self.top.size.to_be_bytes());
         out.extend_from_slice(self.top.hash.as_bytes());
@@ -1409,9 +1520,14 @@ impl Record {
         out
     }
 
+    /// The hash algorithm used by this tree.
+    pub const fn alg(&self) -> HashAlg {
+        self.top.hash.alg()
+    }
+
     /// The tree's root: the hash of the record.
     pub fn root(&self) -> Root {
-        Root::of_record(&self.encode())
+        Root::of_record(self.alg(), &self.encode())
     }
 
     /// The file or folder on top of the tree.
@@ -1436,6 +1552,7 @@ impl Record {
 /// What must hold between a record's numbers in any tree. Whether the totals
 /// are right is checked against the whole tree.
 fn check_totals(top: &Target, totals: &Totals) -> Result<()> {
+    let item_bytes = top.hash.alg().list_item_bytes() as u64;
     let fits = totals.chunks <= totals.chunk_bytes
         && totals.chunk_bytes <= top.size
         && totals
@@ -1444,9 +1561,9 @@ fn check_totals(top: &Target, totals: &Totals) -> Result<()> {
             .is_none_or(|most| totals.chunk_bytes <= most)
         && totals
             .chunks
-            .checked_mul(LIST_ITEM_BYTES as u64)
+            .checked_mul(item_bytes)
             .is_some_and(|least| totals.list_bytes >= least)
-        && (top.kind == Kind::Folder || totals.list_bytes % LIST_ITEM_BYTES as u64 == 0);
+        && (top.kind == Kind::Folder || totals.list_bytes % item_bytes == 0);
     if fits {
         Ok(())
     } else {
@@ -1458,15 +1575,17 @@ fn check_totals(top: &Target, totals: &Totals) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn chunk(seed: u8, length: u32) -> ChunkRef {
+    const ALGS: [HashAlg; 2] = [HashAlg::Sha256, HashAlg::Sha3_512];
+
+    fn chunk(alg: HashAlg, seed: u8, length: u32) -> ChunkRef {
         ChunkRef {
-            hash: Hash::of(&[seed]),
+            hash: Hash::of(alg, &[seed]),
             length,
         }
     }
 
-    fn file(seed: u8) -> Target {
-        FileList::new(vec![chunk(seed, u32::from(seed) + 1)])
+    fn file(alg: HashAlg, seed: u8) -> Target {
+        FileList::new(alg, vec![chunk(alg, seed, u32::from(seed) + 1)])
             .unwrap()
             .target()
     }
@@ -1475,19 +1594,20 @@ mod tests {
         Entry::new(name, target, ExtraData::new()).unwrap()
     }
 
-    fn folder(names: &[&str]) -> FolderList {
+    fn folder(alg: HashAlg, names: &[&str]) -> FolderList {
         FolderList::new(
+            alg,
             names
                 .iter()
                 .enumerate()
-                .map(|(index, name)| entry(name, file(index as u8)))
+                .map(|(index, name)| entry(name, file(alg, index as u8)))
                 .collect(),
         )
         .unwrap()
     }
 
-    fn sha(parts: &[&[u8]]) -> Hash {
-        Hash::of(&parts.concat())
+    fn digest(alg: HashAlg, parts: &[&[u8]]) -> Hash {
+        Hash::of(alg, &parts.concat())
     }
 
     fn u64be(value: u64) -> [u8; 8] {
@@ -1509,207 +1629,275 @@ mod tests {
 
     #[test]
     fn every_hash_covers_exactly_the_bytes_the_format_names() {
-        // A file's list item, and its leaf.
-        let first = chunk(1, 5);
-        let second = chunk(2, 7);
-        let mut item = first.hash.as_bytes().to_vec();
-        item.extend_from_slice(&5_u32.to_be_bytes());
-        let one = FileList::new(vec![first]).unwrap();
-        assert_eq!(one.encode(), item);
-        let first_leaf = sha(&[&[0x00], &item]);
-        assert_eq!(
-            first.leaf(),
-            Node {
-                hash: first_leaf,
-                size: 5
-            }
-        );
+        for alg in ALGS {
+            // A file's list item, and its leaf.
+            let first = chunk(alg, 1, 5);
+            let second = chunk(alg, 2, 7);
+            let mut item = first.hash.as_bytes().to_vec();
+            item.extend_from_slice(&5_u32.to_be_bytes());
+            let one = FileList::new(alg, vec![first]).unwrap();
+            assert_eq!(one.encode(), item);
+            let first_leaf = digest(alg, &[&[0x00], &item]);
+            assert_eq!(
+                first.leaf(),
+                Node {
+                    hash: first_leaf,
+                    size: 5
+                }
+            );
 
-        // A file of one chunk: the leaf is the top of its list.
-        assert_eq!(
-            *one.hash(),
-            sha(&[&[0x10], &u64be(1), &u64be(5), first_leaf.as_bytes()])
-        );
+            // A file of one chunk: the leaf is the top of its list.
+            assert_eq!(
+                *one.hash(),
+                digest(alg, &[&[0x10], &u64be(1), &u64be(5), first_leaf.as_bytes()])
+            );
 
-        // A file of two chunks: the top is a fork over the two leaves.
-        let second_leaf = second.leaf().hash;
-        let top = sha(&[
-            &[0x01],
-            first_leaf.as_bytes(),
-            &u64be(5),
-            &u64be(1),
-            second_leaf.as_bytes(),
-            &u64be(7),
-            &u64be(1),
-        ]);
-        let two = FileList::new(vec![first, second]).unwrap();
-        assert_eq!(two.size(), 12);
-        assert_eq!(
-            *two.hash(),
-            sha(&[&[0x10], &u64be(2), &u64be(12), top.as_bytes()])
-        );
+            // A file of two chunks: the top is a fork over the two leaves.
+            let second_leaf = second.leaf().hash;
+            let top = digest(
+                alg,
+                &[
+                    &[0x01],
+                    first_leaf.as_bytes(),
+                    &u64be(5),
+                    &u64be(1),
+                    second_leaf.as_bytes(),
+                    &u64be(7),
+                    &u64be(1),
+                ],
+            );
+            let two = FileList::new(alg, vec![first, second]).unwrap();
+            assert_eq!(two.size(), 12);
+            assert_eq!(
+                *two.hash(),
+                digest(alg, &[&[0x10], &u64be(2), &u64be(12), top.as_bytes()])
+            );
 
-        // An entry with extra data, and its leaf.
-        let extra = ExtraData::new()
-            .with("mode", "644")
-            .unwrap()
-            .with("a", [0xff_u8])
+            // An entry with extra data, and its leaf.
+            let extra = ExtraData::new()
+                .with("mode", "644")
+                .unwrap()
+                .with("a", [0xff_u8])
+                .unwrap();
+            let named = Entry::new("b.txt", two.target(), extra).unwrap();
+            let mut extra_bytes = vec![0, 2];
+            extra_bytes.extend_from_slice(&[0, 1, b'a', 0, 1, 0xff]);
+            extra_bytes.extend_from_slice(&[0, 4, b'm', b'o', b'd', b'e', 0, 3, b'6', b'4', b'4']);
+            let named_bytes = entry_bytes(1, 12, two.hash(), b"b.txt", &extra_bytes);
+            let mut encoded = Vec::new();
+            named.encode_into(&mut encoded);
+            assert_eq!(encoded, named_bytes);
+            assert_eq!(named.encoded_len(), named_bytes.len());
+            let named_leaf = digest(alg, &[&[0x02], &named_bytes]);
+            assert_eq!(
+                named.leaf(),
+                Node {
+                    hash: named_leaf,
+                    size: 12
+                }
+            );
+
+            // A folder of an empty folder and that file.
+            let empty = FolderList::new(alg, Vec::new()).unwrap();
+            let zeros = vec![0_u8; alg.digest_len()];
+            assert_eq!(
+                *empty.hash(),
+                digest(alg, &[&[0x11], &u64be(0), &u64be(0), &zeros])
+            );
+            let inner = entry("a", empty.target());
+            let inner_bytes = entry_bytes(2, 0, empty.hash(), b"a", &NO_EXTRA);
+            let inner_leaf = digest(alg, &[&[0x02], &inner_bytes]);
+            let both = FolderList::new(alg, vec![inner, named]).unwrap();
+            assert_eq!(
+                both.encode(),
+                [inner_bytes.clone(), named_bytes.clone()].concat()
+            );
+            assert_eq!(
+                both.encoded_len(),
+                (inner_bytes.len() + named_bytes.len()) as u64
+            );
+            let folder_top = digest(
+                alg,
+                &[
+                    &[0x03],
+                    inner_leaf.as_bytes(),
+                    &u64be(0),
+                    &u64be(1),
+                    named_leaf.as_bytes(),
+                    &u64be(12),
+                    &u64be(1),
+                    b"b.txt",
+                ],
+            );
+            assert_eq!(
+                *both.hash(),
+                digest(
+                    alg,
+                    &[&[0x11], &u64be(2), &u64be(12), folder_top.as_bytes()]
+                )
+            );
+
+            // The record, and the root.
+            let totals = Totals {
+                chunks: 2,
+                chunk_bytes: 12,
+                list_bytes: 2 * alg.list_item_bytes() as u64 + both.encoded_len(),
+            };
+            let record = Record::new(
+                both.target(),
+                totals,
+                Chunking::fixed(5).unwrap(),
+                ExtraData::new(),
+            )
             .unwrap();
-        let named = Entry::new("b.txt", two.target(), extra).unwrap();
-        let mut extra_bytes = vec![0, 2];
-        extra_bytes.extend_from_slice(&[0, 1, b'a', 0, 1, 0xff]);
-        extra_bytes.extend_from_slice(&[0, 4, b'm', b'o', b'd', b'e', 0, 3, b'6', b'4', b'4']);
-        let named_bytes = entry_bytes(1, 12, two.hash(), b"b.txt", &extra_bytes);
-        let mut encoded = Vec::new();
-        named.encode_into(&mut encoded);
-        assert_eq!(encoded, named_bytes);
-        assert_eq!(named.encoded_len(), named_bytes.len());
-        let named_leaf = sha(&[&[0x02], &named_bytes]);
-        assert_eq!(
-            named.leaf(),
-            Node {
-                hash: named_leaf,
-                size: 12
-            }
-        );
+            let mut record_bytes = vec![0x20, alg.code(), 2];
+            record_bytes.extend_from_slice(&u64be(12));
+            record_bytes.extend_from_slice(both.hash().as_bytes());
+            record_bytes.extend_from_slice(&u64be(2));
+            record_bytes.extend_from_slice(&u64be(12));
+            record_bytes.extend_from_slice(&u64be(totals.list_bytes));
+            record_bytes.extend_from_slice(&[0, 1, 0, 8]);
+            record_bytes.extend_from_slice(b"chunking");
+            record_bytes.extend_from_slice(&[0, 7]);
+            record_bytes.extend_from_slice(b"fixed-5");
+            assert_eq!(record.encode(), record_bytes);
+            assert_eq!(*record.root().as_hash(), Hash::of(alg, &record_bytes));
+            assert_eq!(Record::decode(&record_bytes).unwrap(), record);
+        }
+    }
 
-        // A folder of an empty folder and that file.
-        let empty = FolderList::new(Vec::new()).unwrap();
-        assert_eq!(
-            *empty.hash(),
-            sha(&[&[0x11], &u64be(0), &u64be(0), &[0; 32]])
-        );
-        let inner = entry("a", empty.target());
-        let inner_bytes = entry_bytes(2, 0, empty.hash(), b"a", &NO_EXTRA);
-        let inner_leaf = sha(&[&[0x02], &inner_bytes]);
-        let both = FolderList::new(vec![inner, named]).unwrap();
-        assert_eq!(
-            both.encode(),
-            [inner_bytes.clone(), named_bytes.clone()].concat()
-        );
-        assert_eq!(
-            both.encoded_len(),
-            (inner_bytes.len() + named_bytes.len()) as u64
-        );
-        let folder_top = sha(&[
-            &[0x03],
-            inner_leaf.as_bytes(),
-            &u64be(0),
-            &u64be(1),
-            named_leaf.as_bytes(),
-            &u64be(12),
-            &u64be(1),
-            b"b.txt",
-        ]);
-        assert_eq!(
-            *both.hash(),
-            sha(&[&[0x11], &u64be(2), &u64be(12), folder_top.as_bytes()])
-        );
+    #[test]
+    fn mixed_hash_algorithms_are_refused_in_lists_and_branches() {
+        let c2 = chunk(HashAlg::Sha256, 1, 5);
+        let c3 = chunk(HashAlg::Sha3_512, 1, 5);
+        assert!(FileList::new(HashAlg::Sha256, vec![c2, c3]).is_err());
+        assert!(FileList::new(HashAlg::Sha3_512, vec![c2, c3]).is_err());
 
-        // The record, and the root.
-        let totals = Totals {
-            chunks: 2,
-            chunk_bytes: 12,
-            list_bytes: 72 + both.encoded_len(),
-        };
-        let record = Record::new(
-            both.target(),
-            totals,
-            Chunking::fixed(5).unwrap(),
-            ExtraData::new(),
-        )
-        .unwrap();
-        let mut record_bytes = vec![0x20, 2];
-        record_bytes.extend_from_slice(&u64be(12));
-        record_bytes.extend_from_slice(both.hash().as_bytes());
-        record_bytes.extend_from_slice(&u64be(2));
-        record_bytes.extend_from_slice(&u64be(12));
-        record_bytes.extend_from_slice(&u64be(totals.list_bytes));
-        record_bytes.extend_from_slice(&[0, 1, 0, 8]);
-        record_bytes.extend_from_slice(b"chunking");
-        record_bytes.extend_from_slice(&[0, 7]);
-        record_bytes.extend_from_slice(b"fixed-5");
-        assert_eq!(record.encode(), record_bytes);
-        assert_eq!(*record.root().as_hash(), Hash::of(&record_bytes));
-        assert_eq!(Record::decode(&record_bytes).unwrap(), record);
+        let f2 = file(HashAlg::Sha256, 1);
+        let f3 = file(HashAlg::Sha3_512, 1);
+        assert!(FolderList::new(HashAlg::Sha256, vec![entry("a", f2), entry("b", f3)]).is_err());
+        assert!(FolderList::new(HashAlg::Sha3_512, vec![entry("a", f2), entry("b", f3)]).is_err());
+
+        let list2 = FileList::new(HashAlg::Sha256, vec![c2]).unwrap();
+        let list3 = FileList::new(HashAlg::Sha3_512, vec![c3]).unwrap();
+        let branch2 = list2.open(0, 1).unwrap();
+        assert!(branch2.check(&list3.target(), None).is_err());
+        let branch3 = list3.open(0, 1).unwrap();
+        assert!(branch3.check(&list2.target(), None).is_err());
+
+        let dir2 = folder(HashAlg::Sha256, &["a"]);
+        let dir3 = folder(HashAlg::Sha3_512, &["a"]);
+        assert!(dir2.open(0, 1).unwrap().check(&dir3.target()).is_err());
+        assert!(dir3.open(0, 1).unwrap().check(&dir2.target()).is_err());
+        assert!(dir2
+            .open_name("a")
+            .unwrap()
+            .check_name(&dir3.target(), "a")
+            .is_err());
     }
 
     #[test]
     fn the_same_thing_has_the_same_hash_wherever_it_is() {
-        // A file's hash covers its chunks, and nothing about where it sits.
-        let list = FileList::new(vec![chunk(1, 5), chunk(2, 7), chunk(1, 5)]).unwrap();
-        let here = FolderList::new(vec![entry("a.bin", list.target())]).unwrap();
-        let there = FolderList::new(vec![
-            entry("other", file(9)),
-            entry("renamed.bin", list.target()),
-        ])
-        .unwrap();
-        assert_eq!(here.entries()[0].hash(), there.entries()[1].hash());
-        assert_ne!(here.hash(), there.hash());
+        for alg in ALGS {
+            // A file's hash covers its chunks, and nothing about where it sits.
+            let list = FileList::new(
+                alg,
+                vec![chunk(alg, 1, 5), chunk(alg, 2, 7), chunk(alg, 1, 5)],
+            )
+            .unwrap();
+            let here = FolderList::new(alg, vec![entry("a.bin", list.target())]).unwrap();
+            let there = FolderList::new(
+                alg,
+                vec![
+                    entry("other", file(alg, 9)),
+                    entry("renamed.bin", list.target()),
+                ],
+            )
+            .unwrap();
+            assert_eq!(here.entries()[0].hash(), there.entries()[1].hash());
+            assert_ne!(here.hash(), there.hash());
 
-        // A folder's hash covers its entries, and no name for itself.
-        let outer = FolderList::new(vec![
-            entry("one", here.target()),
-            entry("two", here.target()),
-        ])
-        .unwrap();
-        assert_eq!(outer.entries()[0].hash(), outer.entries()[1].hash());
-        assert_eq!(outer.size(), 2 * here.size());
+            // A folder's hash covers its entries, and no name for itself.
+            let outer = FolderList::new(
+                alg,
+                vec![entry("one", here.target()), entry("two", here.target())],
+            )
+            .unwrap();
+            assert_eq!(outer.entries()[0].hash(), outer.entries()[1].hash());
+            assert_eq!(outer.size(), 2 * here.size());
 
-        // Every empty file is one file, and it is not the empty folder.
-        let empty_file = FileList::new(Vec::new()).unwrap();
-        assert_eq!(*empty_file.hash(), file_hash(0, 0, &Hash::ZERO));
-        assert_eq!(empty_file, FileList::decode(&[]).unwrap());
-        let empty_folder = FolderList::decode(&[]).unwrap();
-        assert_eq!(*empty_folder.hash(), folder_hash(0, 0, &Hash::ZERO));
-        assert_ne!(empty_file.hash(), empty_folder.hash());
+            // Every empty file is one file, and it is not the empty folder.
+            let empty_file = FileList::new(alg, Vec::new()).unwrap();
+            assert_eq!(*empty_file.hash(), file_hash(0, 0, &Hash::zero(alg)));
+            assert_eq!(empty_file, FileList::decode(alg, &[]).unwrap());
+            let empty_folder = FolderList::decode(alg, &[]).unwrap();
+            assert_eq!(*empty_folder.hash(), folder_hash(0, 0, &Hash::zero(alg)));
+            assert_ne!(empty_file.hash(), empty_folder.hash());
 
-        // The chunks' order, their number and their lengths are all covered.
-        let other_order = FileList::new(vec![chunk(2, 7), chunk(1, 5), chunk(1, 5)]).unwrap();
-        let one_less = FileList::new(vec![chunk(1, 5), chunk(2, 7)]).unwrap();
-        let other_length = FileList::new(vec![chunk(1, 5), chunk(2, 6), chunk(1, 6)]).unwrap();
-        assert_eq!(other_length.size(), list.size());
-        for other in [&other_order, &one_less, &other_length] {
-            assert_ne!(other.hash(), list.hash());
+            // The chunks' order, their number and their lengths are all covered.
+            let other_order = FileList::new(
+                alg,
+                vec![chunk(alg, 2, 7), chunk(alg, 1, 5), chunk(alg, 1, 5)],
+            )
+            .unwrap();
+            let one_less = FileList::new(alg, vec![chunk(alg, 1, 5), chunk(alg, 2, 7)]).unwrap();
+            let other_length = FileList::new(
+                alg,
+                vec![chunk(alg, 1, 5), chunk(alg, 2, 6), chunk(alg, 1, 6)],
+            )
+            .unwrap();
+            assert_eq!(other_length.size(), list.size());
+            for other in [&other_order, &one_less, &other_length] {
+                assert_ne!(other.hash(), list.hash());
+            }
         }
     }
 
     #[test]
     fn an_entry_differs_with_its_name_kind_size_hash_and_extra_data() {
-        let target = file(1);
-        let base = FolderList::new(vec![entry("a", target)]).unwrap();
-        let renamed = FolderList::new(vec![entry("b", target)]).unwrap();
-        let as_folder = FolderList::new(vec![entry(
-            "a",
-            Target {
-                kind: Kind::Folder,
-                ..target
-            },
-        )])
-        .unwrap();
-        let resized = FolderList::new(vec![entry(
-            "a",
-            Target {
-                size: target.size + 1,
-                ..target
-            },
-        )])
-        .unwrap();
-        let other_file = FolderList::new(vec![entry("a", file(2))]).unwrap();
-        let with_extra = FolderList::new(vec![Entry::new(
-            "a",
-            target,
-            ExtraData::new().with("mode", "755").unwrap(),
-        )
-        .unwrap()])
-        .unwrap();
-        for other in [&renamed, &as_folder, &resized, &other_file, &with_extra] {
-            assert_ne!(other.hash(), base.hash());
+        for alg in ALGS {
+            let target = file(alg, 1);
+            let base = FolderList::new(alg, vec![entry("a", target)]).unwrap();
+            let renamed = FolderList::new(alg, vec![entry("b", target)]).unwrap();
+            let as_folder = FolderList::new(
+                alg,
+                vec![entry(
+                    "a",
+                    Target {
+                        kind: Kind::Folder,
+                        ..target
+                    },
+                )],
+            )
+            .unwrap();
+            let resized = FolderList::new(
+                alg,
+                vec![entry(
+                    "a",
+                    Target {
+                        size: target.size + 1,
+                        ..target
+                    },
+                )],
+            )
+            .unwrap();
+            let other_file = FolderList::new(alg, vec![entry("a", file(alg, 2))]).unwrap();
+            let with_extra = FolderList::new(
+                alg,
+                vec![
+                    Entry::new("a", target, ExtraData::new().with("mode", "755").unwrap()).unwrap(),
+                ],
+            )
+            .unwrap();
+            for other in [&renamed, &as_folder, &resized, &other_file, &with_extra] {
+                assert_ne!(other.hash(), base.hash());
+            }
         }
     }
 
     #[test]
     fn names_are_held_to_the_rules() {
+        let alg = HashAlg::Sha256;
         let long = "x".repeat(255);
         for name in [
             "a",
@@ -1727,26 +1915,40 @@ mod tests {
         for name in ["", ".", "..", "a/b", "/", "a\0b", too_long.as_str()] {
             assert!(check_name(name).is_err(), "{name:?}");
             assert!(
-                Entry::new(name, file(1), ExtraData::new()).is_err(),
+                Entry::new(name, file(alg, 1), ExtraData::new()).is_err(),
                 "{name:?}"
             );
         }
         // Names are compared as bytes: these are two names.
-        assert!(FolderList::new(vec![entry("File", file(1)), entry("file", file(2))]).is_ok());
+        assert!(FolderList::new(
+            alg,
+            vec![entry("File", file(alg, 1)), entry("file", file(alg, 2))]
+        )
+        .is_ok());
     }
 
     #[test]
     fn a_folder_list_is_sorted_by_its_names_bytes_with_no_name_twice() {
-        assert!(FolderList::new(vec![entry("b", file(1)), entry("a", file(2))]).is_err());
-        assert!(FolderList::new(vec![entry("a", file(1)), entry("a", file(1))]).is_err());
-        // Bytes, not letters: "Z" sorts before "a", and "a" before "a0".
-        let list = folder(&["Z", "a", "a0", "b"]);
-        assert_eq!(list.get("a0").unwrap().name(), "a0");
-        assert!(list.get("a1").is_none());
-        let unsorted = [list.encode(), folder(&["B"]).encode()].concat();
-        assert!(FolderList::decode(&unsorted).is_err());
-        let twice = [folder(&["a"]).encode(), folder(&["a"]).encode()].concat();
-        assert!(FolderList::decode(&twice).is_err());
+        for alg in ALGS {
+            assert!(FolderList::new(
+                alg,
+                vec![entry("b", file(alg, 1)), entry("a", file(alg, 2))]
+            )
+            .is_err());
+            assert!(FolderList::new(
+                alg,
+                vec![entry("a", file(alg, 1)), entry("a", file(alg, 1))]
+            )
+            .is_err());
+            // Bytes, not letters: "Z" sorts before "a", and "a" before "a0".
+            let list = folder(alg, &["Z", "a", "a0", "b"]);
+            assert_eq!(list.get("a0").unwrap().name(), "a0");
+            assert!(list.get("a1").is_none());
+            let unsorted = [list.encode(), folder(alg, &["B"]).encode()].concat();
+            assert!(FolderList::decode(alg, &unsorted).is_err());
+            let twice = [folder(alg, &["a"]).encode(), folder(alg, &["a"]).encode()].concat();
+            assert!(FolderList::decode(alg, &twice).is_err());
+        }
     }
 
     #[test]
@@ -1810,120 +2012,139 @@ mod tests {
 
     #[test]
     fn lists_are_read_strictly() {
-        let hash = Hash::of(b"x");
-        // A file's list: whole items, and chunks of 1 byte to 8 MiB.
-        let item = |length: u32| [hash.as_bytes().as_slice(), &length.to_be_bytes()].concat();
-        assert!(FileList::decode(&item(1)).is_ok());
-        assert!(FileList::decode(&item(MAX_CHUNK_BYTES as u32)).is_ok());
-        assert!(FileList::decode(&item(0)).is_err());
-        assert!(FileList::decode(&item(MAX_CHUNK_BYTES as u32 + 1)).is_err());
-        assert!(FileList::decode(&item(1)[..35]).is_err());
-        assert!(FileList::decode(&[item(1), vec![0]].concat()).is_err());
-        assert!(ChunkRef::of(&[]).is_err());
-        assert_eq!(ChunkRef::of(b"x").unwrap(), ChunkRef { hash, length: 1 });
+        for alg in ALGS {
+            let hash = Hash::of(alg, b"x");
+            let item_bytes = alg.list_item_bytes();
+            // A file's list: whole items, and chunks of 1 byte to 8 MiB.
+            let item = |length: u32| [hash.as_bytes(), &length.to_be_bytes()].concat();
+            assert!(FileList::decode(alg, &item(1)).is_ok());
+            assert!(FileList::decode(alg, &item(MAX_CHUNK_BYTES as u32)).is_ok());
+            assert!(FileList::decode(alg, &item(0)).is_err());
+            assert!(FileList::decode(alg, &item(MAX_CHUNK_BYTES as u32 + 1)).is_err());
+            assert!(FileList::decode(alg, &item(1)[..item_bytes - 1]).is_err());
+            assert!(FileList::decode(alg, &[item(1), vec![0]].concat()).is_err());
+            assert!(ChunkRef::of(alg, &[]).is_err());
+            assert_eq!(
+                ChunkRef::of(alg, b"x").unwrap(),
+                ChunkRef { hash, length: 1 }
+            );
 
-        // A folder's list: every entry whole, of a known kind, validly named.
-        assert!(FolderList::decode(&entry_bytes(1, 3, &hash, b"a", &NO_EXTRA)).is_ok());
-        assert!(FolderList::decode(&entry_bytes(2, 3, &hash, b"a", &NO_EXTRA)).is_ok());
-        for kind in [0, 3, 0xff] {
-            assert!(FolderList::decode(&entry_bytes(kind, 3, &hash, b"a", &NO_EXTRA)).is_err());
+            // A folder's list: every entry whole, of a known kind, validly named.
+            assert!(FolderList::decode(alg, &entry_bytes(1, 3, &hash, b"a", &NO_EXTRA)).is_ok());
+            assert!(FolderList::decode(alg, &entry_bytes(2, 3, &hash, b"a", &NO_EXTRA)).is_ok());
+            for kind in [0, 3, 0xff] {
+                assert!(
+                    FolderList::decode(alg, &entry_bytes(kind, 3, &hash, b"a", &NO_EXTRA)).is_err()
+                );
+            }
+            for name in [
+                &b""[..],
+                b".",
+                b"..",
+                b"a/b",
+                b"a\0",
+                &[0xff, 0xfe],
+                &[b'x'; 256],
+            ] {
+                let bytes = entry_bytes(1, 3, &hash, name, &NO_EXTRA);
+                assert!(FolderList::decode(alg, &bytes).is_err(), "{name:?}");
+            }
+            let whole = entry_bytes(1, 3, &hash, b"a", &NO_EXTRA);
+            for cut in 1..whole.len() {
+                assert!(
+                    FolderList::decode(alg, &whole[..cut]).is_err(),
+                    "cut at {cut}"
+                );
+            }
+            assert!(FolderList::decode(alg, &[whole.clone(), vec![0]].concat()).is_err());
+            // A list's sizes are added up, and a sum that does not fit is refused.
+            let huge = [
+                entry_bytes(1, u64::MAX, &hash, b"a", &NO_EXTRA),
+                entry_bytes(1, 1, &hash, b"b", &NO_EXTRA),
+            ]
+            .concat();
+            assert!(matches!(
+                FolderList::decode(alg, &huge),
+                Err(Error::SizeOverflow { .. })
+            ));
         }
-        for name in [
-            &b""[..],
-            b".",
-            b"..",
-            b"a/b",
-            b"a\0",
-            &[0xff, 0xfe],
-            &[b'x'; 256],
-        ] {
-            let bytes = entry_bytes(1, 3, &hash, name, &NO_EXTRA);
-            assert!(FolderList::decode(&bytes).is_err(), "{name:?}");
-        }
-        let whole = entry_bytes(1, 3, &hash, b"a", &NO_EXTRA);
-        for cut in 1..whole.len() {
-            assert!(FolderList::decode(&whole[..cut]).is_err(), "cut at {cut}");
-        }
-        assert!(FolderList::decode(&[whole.clone(), vec![0]].concat()).is_err());
-        // A list's sizes are added up, and a sum that does not fit is refused.
-        let huge = [
-            entry_bytes(1, u64::MAX, &hash, b"a", &NO_EXTRA),
-            entry_bytes(1, 1, &hash, b"b", &NO_EXTRA),
-        ]
-        .concat();
-        assert!(matches!(
-            FolderList::decode(&huge),
-            Err(Error::SizeOverflow { .. })
-        ));
     }
 
     #[test]
     fn a_record_is_read_strictly() {
-        let top = folder(&["a", "b"]).target();
-        let totals = Totals {
-            chunks: 2,
-            chunk_bytes: 3,
-            list_bytes: 200,
-        };
-        let extra = ExtraData::new()
-            .with(CHUNKING_KEY, "a caller cannot set this")
-            .unwrap()
-            .with(TIMESTAMP_KEY, "2026-11-12T00:00:00Z")
-            .unwrap();
-        let record = Record::new(top, totals, Chunking::FastCdcV1, extra).unwrap();
-        assert_eq!(record.extra().text(CHUNKING_KEY), Some("fastcdc-v1"));
-        assert_eq!(record.chunking(), Chunking::FastCdcV1);
-        assert_eq!(record.top(), top);
-        assert_eq!(record.totals(), totals);
-        let bytes = record.encode();
-        assert_eq!(Record::decode(&bytes).unwrap(), record);
-        assert_eq!(record.root(), Root::of_record(&bytes));
-
-        for cut in 0..bytes.len() {
-            assert!(Record::decode(&bytes[..cut]).is_err(), "cut at {cut}");
-        }
-        assert!(Record::decode(&[bytes.clone(), vec![0]].concat()).is_err());
-        let mut other_mark = bytes.clone();
-        other_mark[0] = 0x21;
-        assert!(Record::decode(&other_mark).is_err());
-        let mut other_kind = bytes.clone();
-        other_kind[1] = 3;
-        assert!(Record::decode(&other_kind).is_err());
-
-        // A record that does not say how its tree was chunked is no record.
-        let mut untagged = bytes[..66].to_vec();
-        untagged.extend_from_slice(&NO_EXTRA);
-        assert!(Record::decode(&untagged).is_err());
-        let mut unknown = bytes[..66].to_vec();
-        unknown.extend_from_slice(&[0, 1, 0, 8]);
-        unknown.extend_from_slice(b"chunking");
-        unknown.extend_from_slice(&[0, 8]);
-        unknown.extend_from_slice(b"fixed-2m");
-        assert!(Record::decode(&unknown).is_err());
-
-        // Totals that no tree can have.
-        let bad_totals = [
-            (3, 2, 200),            // more chunks than chunk bytes
-            (1, top.size + 1, 200), // more chunk bytes than the tree holds
-            (2, 3, 71),             // lists too short to name the chunks
-            (0, 1, 0),              // bytes without chunks
-        ];
-        for (chunks, chunk_bytes, list_bytes) in bad_totals {
+        for alg in ALGS {
+            let item_bytes = alg.list_item_bytes() as u64;
+            let fixed = alg.record_fixed_bytes();
+            let top = folder(alg, &["a", "b"]).target();
             let totals = Totals {
-                chunks,
-                chunk_bytes,
-                list_bytes,
+                chunks: 2,
+                chunk_bytes: 3,
+                list_bytes: 200,
             };
-            let made = Record::new(top, totals, Chunking::FastCdcV1, ExtraData::new());
-            assert!(made.is_err(), "{totals:?}");
+            let extra = ExtraData::new()
+                .with(CHUNKING_KEY, "a caller cannot set this")
+                .unwrap()
+                .with(TIMESTAMP_KEY, "2026-11-12T00:00:00Z")
+                .unwrap();
+            let record = Record::new(top, totals, Chunking::FastCdcV1, extra).unwrap();
+            assert_eq!(record.alg(), alg);
+            assert_eq!(record.extra().text(CHUNKING_KEY), Some("fastcdc-v1"));
+            assert_eq!(record.chunking(), Chunking::FastCdcV1);
+            assert_eq!(record.top(), top);
+            assert_eq!(record.totals(), totals);
+            let bytes = record.encode();
+            assert_eq!(Record::decode(&bytes).unwrap(), record);
+            assert_eq!(record.root(), Root::of_record(alg, &bytes));
+
+            for cut in 0..bytes.len() {
+                assert!(Record::decode(&bytes[..cut]).is_err(), "cut at {cut}");
+            }
+            assert!(Record::decode(&[bytes.clone(), vec![0]].concat()).is_err());
+            let mut other_mark = bytes.clone();
+            other_mark[0] = 0x21;
+            assert!(Record::decode(&other_mark).is_err());
+            let mut other_alg = bytes.clone();
+            other_alg[1] = 0x1e;
+            assert!(Record::decode(&other_alg).is_err());
+            let mut other_kind = bytes.clone();
+            other_kind[2] = 3;
+            assert!(Record::decode(&other_kind).is_err());
+
+            // A record that does not say how its tree was chunked is no record.
+            let mut untagged = bytes[..fixed].to_vec();
+            untagged.extend_from_slice(&NO_EXTRA);
+            assert!(Record::decode(&untagged).is_err());
+            let mut unknown = bytes[..fixed].to_vec();
+            unknown.extend_from_slice(&[0, 1, 0, 8]);
+            unknown.extend_from_slice(b"chunking");
+            unknown.extend_from_slice(&[0, 8]);
+            unknown.extend_from_slice(b"fixed-2m");
+            assert!(Record::decode(&unknown).is_err());
+
+            // Totals that no tree can have.
+            let bad_totals = [
+                (3, 2, 200),                // more chunks than chunk bytes
+                (1, top.size + 1, 200),     // more chunk bytes than the tree holds
+                (2, 3, 2 * item_bytes - 1), // lists too short to name the chunks
+                (0, 1, 0),                  // bytes without chunks
+            ];
+            for (chunks, chunk_bytes, list_bytes) in bad_totals {
+                let totals = Totals {
+                    chunks,
+                    chunk_bytes,
+                    list_bytes,
+                };
+                let made = Record::new(top, totals, Chunking::FastCdcV1, ExtraData::new());
+                assert!(made.is_err(), "{alg} {totals:?}");
+            }
+            let file_top = FileList::new(alg, vec![chunk(alg, 1, 5)]).unwrap().target();
+            let uneven = Totals {
+                chunks: 1,
+                chunk_bytes: 5,
+                list_bytes: item_bytes + 1,
+            };
+            assert!(Record::new(file_top, uneven, Chunking::FastCdcV1, ExtraData::new()).is_err());
         }
-        let file_top = FileList::new(vec![chunk(1, 5)]).unwrap().target();
-        let uneven = Totals {
-            chunks: 1,
-            chunk_bytes: 5,
-            list_bytes: 37,
-        };
-        assert!(Record::new(file_top, uneven, Chunking::FastCdcV1, ExtraData::new()).is_err());
     }
 
     #[test]
@@ -2013,14 +2234,22 @@ mod tests {
             let chunks = fixed.cut(&vec![0_u8; size as usize]).len() as u64;
             assert_eq!(fixed.count_bounds(size), (chunks, chunks), "size {size}");
         }
-        let list = FileList::new(vec![chunk(1, 4), chunk(2, 4), chunk(3, 3)]).unwrap();
+        let alg = HashAlg::Sha256;
+        let list = FileList::new(
+            alg,
+            vec![chunk(alg, 1, 4), chunk(alg, 2, 4), chunk(alg, 3, 3)],
+        )
+        .unwrap();
         assert!(list.check_chunking(fixed).is_ok());
         assert!(list.check_chunking(Chunking::fixed(5).unwrap()).is_err());
         assert!(list.check_chunking(content).is_err());
-        let short_in_the_middle =
-            FileList::new(vec![chunk(1, 4), chunk(2, 3), chunk(3, 4)]).unwrap();
+        let short_in_the_middle = FileList::new(
+            alg,
+            vec![chunk(alg, 1, 4), chunk(alg, 2, 3), chunk(alg, 3, 4)],
+        )
+        .unwrap();
         assert!(short_in_the_middle.check_chunking(fixed).is_err());
-        assert!(FileList::new(Vec::new())
+        assert!(FileList::new(alg, Vec::new())
             .unwrap()
             .check_chunking(content)
             .is_ok());
@@ -2028,182 +2257,194 @@ mod tests {
 
     #[test]
     fn every_branch_of_a_file_checks_and_gives_the_byte_it_starts_at() {
-        for count in 1..=17_u8 {
-            let items: Vec<ChunkRef> = (0..count)
-                .map(|index| chunk(index, u32::from(index % 5) + 1))
-                .collect();
-            let list = FileList::new(items.clone()).unwrap();
-            let open = OpenFile::new(list.clone()).unwrap();
-            let target = list.target();
-            for start in 0..u64::from(count) {
-                for end in start + 1..=u64::from(count) {
-                    let branch = open.open(start, end).unwrap();
-                    assert_eq!(branch, list.open(start, end).unwrap());
-                    assert_eq!(FileBranch::decode(&branch.encode()).unwrap(), branch);
-                    let before: u64 = items[..start as usize]
-                        .iter()
-                        .map(|item| u64::from(item.length))
-                        .sum();
-                    assert_eq!(branch.check(&target, None).unwrap(), before);
-                    assert_eq!(open.start_of(start), Some(before));
-                    assert_eq!(branch.items(), &items[start as usize..end as usize]);
+        for alg in ALGS {
+            for count in 1..=17_u8 {
+                let items: Vec<ChunkRef> = (0..count)
+                    .map(|index| chunk(alg, index, u32::from(index % 5) + 1))
+                    .collect();
+                let list = FileList::new(alg, items.clone()).unwrap();
+                let open = OpenFile::new(list.clone()).unwrap();
+                let target = list.target();
+                for start in 0..u64::from(count) {
+                    for end in start + 1..=u64::from(count) {
+                        let branch = open.open(start, end).unwrap();
+                        assert_eq!(branch, list.open(start, end).unwrap());
+                        assert_eq!(FileBranch::decode(&branch.encode()).unwrap(), branch);
+                        let before: u64 = items[..start as usize]
+                            .iter()
+                            .map(|item| u64::from(item.length))
+                            .sum();
+                        assert_eq!(branch.check(&target, None).unwrap(), before);
+                        assert_eq!(open.start_of(start), Some(before));
+                        assert_eq!(branch.items(), &items[start as usize..end as usize]);
+                    }
                 }
+                assert_eq!(open.start_of(u64::from(count)), Some(list.size()));
+                assert_eq!(open.start_of(u64::from(count) + 1), None);
             }
-            assert_eq!(open.start_of(u64::from(count)), Some(list.size()));
-            assert_eq!(open.start_of(u64::from(count) + 1), None);
         }
     }
 
     #[test]
     fn a_branch_of_a_file_is_refused_for_any_other_file_count_or_place() {
-        let items: Vec<ChunkRef> = (0..9).map(|index| chunk(index, 4)).collect();
-        let list = FileList::new(items).unwrap();
-        let target = list.target();
-        let branch = list.open(3, 5).unwrap();
-        assert_eq!(branch.check(&target, None).unwrap(), 12);
+        for alg in ALGS {
+            let item_bytes = alg.list_item_bytes();
+            let carried_bytes = alg.digest_len() + 8;
+            let items: Vec<ChunkRef> = (0..9).map(|index| chunk(alg, index, 4)).collect();
+            let list = FileList::new(alg, items).unwrap();
+            let target = list.target();
+            let branch = list.open(3, 5).unwrap();
+            assert_eq!(branch.check(&target, None).unwrap(), 12);
 
-        // Another file, another size, and a folder.
-        assert!(matches!(
-            branch.check(&file(1), None),
-            Err(Error::SizeMismatch { .. })
-        ));
-        let other_hash = Target {
-            hash: Hash::of(b"other"),
-            ..target
-        };
-        assert!(matches!(
-            branch.check(&other_hash, None),
-            Err(Error::HashMismatch { .. })
-        ));
-        let other_size = Target {
-            size: target.size + 1,
-            ..target
-        };
-        assert!(matches!(
-            branch.check(&other_size, None),
-            Err(Error::SizeMismatch { .. })
-        ));
-        let as_folder = Target {
-            kind: Kind::Folder,
-            ..target
-        };
-        assert!(branch.check(&as_folder, None).is_err());
+            // Another file, another size, and a folder.
+            assert!(matches!(
+                branch.check(&file(alg, 1), None),
+                Err(Error::SizeMismatch { .. })
+            ));
+            let other_hash = Target {
+                hash: Hash::of(alg, b"other"),
+                ..target
+            };
+            assert!(matches!(
+                branch.check(&other_hash, None),
+                Err(Error::HashMismatch { .. })
+            ));
+            let other_size = Target {
+                size: target.size + 1,
+                ..target
+            };
+            assert!(matches!(
+                branch.check(&other_size, None),
+                Err(Error::SizeMismatch { .. })
+            ));
+            let as_folder = Target {
+                kind: Kind::Folder,
+                ..target
+            };
+            assert!(branch.check(&as_folder, None).is_err());
 
-        // The same bytes with another count, another place, or one item less.
-        let bytes = branch.encode();
-        let with = |at: usize, value: u8| {
-            let mut changed = bytes.clone();
-            changed[at] = value;
-            FileBranch::decode(&changed).and_then(|branch| branch.check(&target, None))
-        };
-        assert!(with(7, 10).is_err(), "as a file of 10 chunks");
-        assert!(with(7, 8).is_err(), "as a file of 8 chunks");
-        assert!(with(15, 4).is_err(), "one place on");
-        assert!(with(15, 2).is_err(), "one place back");
-        assert!(with(19, 1).is_err(), "one item less");
-        assert!(with(19, 0).is_err(), "no items");
-        assert!(with(20, 0).is_err(), "another chunk");
-        let last = bytes.len() - 1;
-        assert!(
-            with(last, bytes[last] ^ 1).is_err(),
-            "another size for a carried node"
-        );
-        for cut in 0..bytes.len() {
-            assert!(FileBranch::decode(&bytes[..cut]).is_err(), "cut at {cut}");
+            // The same bytes with another count, another place, or one item less.
+            // Byte 0 is alg, 1..9 count, 9..17 start, 17..21 shown, 21.. items.
+            let bytes = branch.encode();
+            let with = |at: usize, value: u8| {
+                let mut changed = bytes.clone();
+                changed[at] = value;
+                FileBranch::decode(&changed).and_then(|branch| branch.check(&target, None))
+            };
+            assert!(with(0, 0x1e).is_err(), "unknown algorithm");
+            assert!(with(8, 10).is_err(), "as a file of 10 chunks");
+            assert!(with(8, 8).is_err(), "as a file of 8 chunks");
+            assert!(with(16, 4).is_err(), "one place on");
+            assert!(with(16, 2).is_err(), "one place back");
+            assert!(with(20, 1).is_err(), "one item less");
+            assert!(with(20, 0).is_err(), "no items");
+            assert!(with(21, bytes[21] ^ 1).is_err(), "another chunk");
+            let last = bytes.len() - 1;
+            assert!(
+                with(last, bytes[last] ^ 1).is_err(),
+                "another size for a carried node"
+            );
+            for cut in 0..bytes.len() {
+                assert!(FileBranch::decode(&bytes[..cut]).is_err(), "cut at {cut}");
+            }
+            assert!(FileBranch::decode(&[bytes.clone(), vec![0]].concat()).is_err());
+
+            // The chunks' lengths are held to the way of chunking, when one is given.
+            assert!(branch
+                .check(&target, Some(Chunking::fixed(4).unwrap()))
+                .is_ok());
+            assert!(branch
+                .check(&target, Some(Chunking::fixed(5).unwrap()))
+                .is_err());
+            assert!(branch.check(&target, Some(Chunking::FastCdcV1)).is_err());
+
+            // A branch that claims more carried nodes than any list needs.
+            let mut crowded = bytes[..21 + 2 * item_bytes].to_vec();
+            crowded.extend_from_slice(&81_u16.to_be_bytes());
+            crowded.extend_from_slice(&vec![0; 81 * carried_bytes]);
+            assert!(FileBranch::decode(&crowded).is_err());
+            // A branch that claims more items than it has bytes for.
+            let mut hollow = bytes[..17].to_vec();
+            hollow.extend_from_slice(&u32::MAX.to_be_bytes());
+            assert!(FileBranch::decode(&hollow).is_err());
         }
-        assert!(FileBranch::decode(&[bytes.clone(), vec![0]].concat()).is_err());
-
-        // The chunks' lengths are held to the way of chunking, when one is given.
-        assert!(branch
-            .check(&target, Some(Chunking::fixed(4).unwrap()))
-            .is_ok());
-        assert!(branch
-            .check(&target, Some(Chunking::fixed(5).unwrap()))
-            .is_err());
-        assert!(branch.check(&target, Some(Chunking::FastCdcV1)).is_err());
-
-        // A branch that claims more carried nodes than any list needs.
-        let mut crowded = bytes[..20 + 2 * LIST_ITEM_BYTES].to_vec();
-        crowded.extend_from_slice(&81_u16.to_be_bytes());
-        crowded.extend_from_slice(&[0; 81 * 40]);
-        assert!(FileBranch::decode(&crowded).is_err());
-        // A branch that claims more items than it has bytes for.
-        let mut hollow = bytes[..16].to_vec();
-        hollow.extend_from_slice(&u32::MAX.to_be_bytes());
-        assert!(FileBranch::decode(&hollow).is_err());
     }
 
     #[test]
     fn the_chunks_that_hold_a_stretch_of_bytes_are_found() {
-        let lengths = [3_u32, 1, 4, 1, 5, 9, 2, 6];
-        let items: Vec<ChunkRef> = lengths
-            .iter()
-            .enumerate()
-            .map(|(index, length)| chunk(index as u8, *length))
-            .collect();
-        let list = FileList::new(items).unwrap();
-        let open = OpenFile::new(list.clone()).unwrap();
-        let size = list.size();
-        assert_eq!(size, 31);
-        // Which chunk holds each byte, worked out the long way.
-        let mut holder = Vec::new();
-        for (index, length) in lengths.iter().enumerate() {
-            holder.extend(std::iter::repeat_n(index as u64, *length as usize));
-        }
-        for offset in 0..size {
-            for length in 1..=size - offset {
-                let (first, after) = open.chunks_for(offset, length).unwrap();
-                assert_eq!(first, holder[offset as usize], "{offset}+{length}");
-                assert_eq!(
-                    after,
-                    holder[(offset + length - 1) as usize] + 1,
-                    "{offset}+{length}"
-                );
-                let branch = open.open_bytes(offset, length).unwrap();
-                let starts_at = branch.check(&list.target(), None).unwrap();
-                assert!(starts_at <= offset);
-                let shown: u64 = branch
-                    .items()
-                    .iter()
-                    .map(|item| u64::from(item.length))
-                    .sum();
-                assert!(starts_at + shown >= offset + length);
+        for alg in ALGS {
+            let lengths = [3_u32, 1, 4, 1, 5, 9, 2, 6];
+            let items: Vec<ChunkRef> = lengths
+                .iter()
+                .enumerate()
+                .map(|(index, length)| chunk(alg, index as u8, *length))
+                .collect();
+            let list = FileList::new(alg, items).unwrap();
+            let open = OpenFile::new(list.clone()).unwrap();
+            let size = list.size();
+            assert_eq!(size, 31);
+            // Which chunk holds each byte, worked out the long way.
+            let mut holder = Vec::new();
+            for (index, length) in lengths.iter().enumerate() {
+                holder.extend(std::iter::repeat_n(index as u64, *length as usize));
             }
+            for offset in 0..size {
+                for length in 1..=size - offset {
+                    let (first, after) = open.chunks_for(offset, length).unwrap();
+                    assert_eq!(first, holder[offset as usize], "{offset}+{length}");
+                    assert_eq!(
+                        after,
+                        holder[(offset + length - 1) as usize] + 1,
+                        "{offset}+{length}"
+                    );
+                    let branch = open.open_bytes(offset, length).unwrap();
+                    let starts_at = branch.check(&list.target(), None).unwrap();
+                    assert!(starts_at <= offset);
+                    let shown: u64 = branch
+                        .items()
+                        .iter()
+                        .map(|item| u64::from(item.length))
+                        .sum();
+                    assert!(starts_at + shown >= offset + length);
+                }
+            }
+            assert!(open.chunks_for(0, 0).is_err());
+            assert!(open.chunks_for(size, 1).is_err());
+            assert!(open.chunks_for(size - 1, 2).is_err());
+            assert!(open.chunks_for(u64::MAX, 2).is_err());
+            assert!(OpenFile::new(FileList::new(alg, Vec::new()).unwrap())
+                .unwrap()
+                .chunks_for(0, 1)
+                .is_err());
         }
-        assert!(open.chunks_for(0, 0).is_err());
-        assert!(open.chunks_for(size, 1).is_err());
-        assert!(open.chunks_for(size - 1, 2).is_err());
-        assert!(open.chunks_for(u64::MAX, 2).is_err());
-        assert!(OpenFile::new(FileList::new(Vec::new()).unwrap())
-            .unwrap()
-            .chunks_for(0, 1)
-            .is_err());
     }
 
     #[test]
     fn every_branch_of_a_folder_checks_and_reads_back() {
         let names: Vec<String> = (0..13).map(|index| format!("n{index:02}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        for count in 1..=names.len() {
-            let list = folder(&names[..count]);
-            let open = OpenFolder::new(list.clone()).unwrap();
-            let target = list.target();
-            for start in 0..count as u64 {
-                for end in start + 1..=count as u64 {
-                    let branch = open.open(start, end).unwrap();
-                    assert_eq!(branch, list.open(start, end).unwrap());
-                    assert_eq!(FolderBranch::decode(&branch.encode()).unwrap(), branch);
-                    branch.check(&target).unwrap();
-                    assert_eq!(
-                        branch.entries(),
-                        &list.entries()[start as usize..end as usize]
-                    );
-                    assert!(branch.check(&folder(&["other"]).target()).is_err());
-                    let as_file = Target {
-                        kind: Kind::File,
-                        ..target
-                    };
-                    assert!(branch.check(&as_file).is_err());
+        for alg in ALGS {
+            for count in 1..=names.len() {
+                let list = folder(alg, &names[..count]);
+                let open = OpenFolder::new(list.clone()).unwrap();
+                let target = list.target();
+                for start in 0..count as u64 {
+                    for end in start + 1..=count as u64 {
+                        let branch = open.open(start, end).unwrap();
+                        assert_eq!(branch, list.open(start, end).unwrap());
+                        assert_eq!(FolderBranch::decode(&branch.encode()).unwrap(), branch);
+                        branch.check(&target).unwrap();
+                        assert_eq!(
+                            branch.entries(),
+                            &list.entries()[start as usize..end as usize]
+                        );
+                        assert!(branch.check(&folder(alg, &["other"]).target()).is_err());
+                        let as_file = Target {
+                            kind: Kind::File,
+                            ..target
+                        };
+                        assert!(branch.check(&as_file).is_err());
+                    }
                 }
             }
         }
@@ -2215,60 +2456,66 @@ mod tests {
         let asked = [
             "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "b0", "B",
         ];
-        for count in 1..=names.len() {
-            let list = folder(&names[..count]);
-            let target = list.target();
-            for name in asked {
-                let place = list.place_of(name).unwrap();
-                let truth = list.get(name);
-                // The answer the folder gives.
-                let answer = list.open_name(name).unwrap();
-                assert_eq!(FolderBranch::decode(&answer.encode()).unwrap(), answer);
-                assert_eq!(answer.check_name(&target, name).unwrap(), truth);
-                // Any other entry shown in its place is refused, so there is
-                // one answer, and it is the true one.
-                for other in 0..count as u64 {
-                    let shown = list.open(other, other + 1).unwrap();
-                    let verdict = shown.check_name(&target, name);
-                    if other == place {
-                        assert_eq!(verdict.unwrap(), truth, "{count}: {name} at {other}");
-                    } else {
-                        assert!(verdict.is_err(), "{count}: {name} at {other}");
+        for alg in ALGS {
+            for count in 1..=names.len() {
+                let list = folder(alg, &names[..count]);
+                let target = list.target();
+                for name in asked {
+                    let place = list.place_of(name).unwrap();
+                    let truth = list.get(name);
+                    // The answer the folder gives.
+                    let answer = list.open_name(name).unwrap();
+                    assert_eq!(FolderBranch::decode(&answer.encode()).unwrap(), answer);
+                    assert_eq!(answer.check_name(&target, name).unwrap(), truth);
+                    // Any other entry shown in its place is refused, so there is
+                    // one answer, and it is the true one.
+                    for other in 0..count as u64 {
+                        let shown = list.open(other, other + 1).unwrap();
+                        let verdict = shown.check_name(&target, name);
+                        if other == place {
+                            assert_eq!(verdict.unwrap(), truth, "{alg} {count}: {name} at {other}");
+                        } else {
+                            assert!(verdict.is_err(), "{alg} {count}: {name} at {other}");
+                        }
+                    }
+                    // A branch of two entries is no answer for one name.
+                    if count >= 2 {
+                        let two = list.open(0, 2).unwrap();
+                        assert!(two.check_name(&target, name).is_err());
                     }
                 }
-                // A branch of two entries is no answer for one name.
-                if count >= 2 {
-                    let two = list.open(0, 2).unwrap();
-                    assert!(two.check_name(&target, name).is_err());
-                }
+                assert!(list.open_name("a/b").is_err());
+                let any = list.open(0, 1).unwrap();
+                assert!(any.check_name(&target, "").is_err());
             }
-            assert!(list.open_name("a/b").is_err());
-            let any = list.open(0, 1).unwrap();
-            assert!(any.check_name(&target, "").is_err());
         }
     }
 
     #[test]
     fn an_empty_folder_shows_that_it_holds_no_name() {
-        let empty = FolderList::new(Vec::new()).unwrap();
-        assert_eq!(empty.place_of("a"), None);
-        let answer = empty.open_name("a").unwrap();
-        assert_eq!(FolderBranch::decode(&answer.encode()).unwrap(), answer);
-        assert_eq!(answer.check_name(&empty.target(), "a").unwrap(), None);
-        answer.check(&empty.target()).unwrap();
-        // The same answer for a folder that is not empty is refused.
-        let full = folder(&["a"]);
-        assert!(answer.check_name(&full.target(), "a").is_err());
-        assert!(answer.check(&full.target()).is_err());
-        // And a branch that shows nothing of a folder with entries is no branch.
-        let mut nothing = 3_u64.to_be_bytes().to_vec();
-        nothing.extend_from_slice(&[0; 8 + 4 + 2]);
-        assert!(FolderBranch::decode(&nothing).is_err());
-        let mut carrying = 0_u64.to_be_bytes().to_vec();
-        carrying.extend_from_slice(&[0; 8 + 4]);
-        carrying.extend_from_slice(&[0, 1]);
-        carrying.extend_from_slice(&[0; 40]);
-        carrying.extend_from_slice(&[0, 1, b'a']);
-        assert!(FolderBranch::decode(&carrying).is_err());
+        for alg in ALGS {
+            let empty = FolderList::new(alg, Vec::new()).unwrap();
+            assert_eq!(empty.place_of("a"), None);
+            let answer = empty.open_name("a").unwrap();
+            assert_eq!(FolderBranch::decode(&answer.encode()).unwrap(), answer);
+            assert_eq!(answer.check_name(&empty.target(), "a").unwrap(), None);
+            answer.check(&empty.target()).unwrap();
+            // The same answer for a folder that is not empty is refused.
+            let full = folder(alg, &["a"]);
+            assert!(answer.check_name(&full.target(), "a").is_err());
+            assert!(answer.check(&full.target()).is_err());
+            // And a branch that shows nothing of a folder with entries is no branch.
+            let mut nothing = vec![alg.code()];
+            nothing.extend_from_slice(&3_u64.to_be_bytes());
+            nothing.extend_from_slice(&[0; 8 + 4 + 2]);
+            assert!(FolderBranch::decode(&nothing).is_err());
+            let mut carrying = vec![alg.code()];
+            carrying.extend_from_slice(&0_u64.to_be_bytes());
+            carrying.extend_from_slice(&[0; 8 + 4]);
+            carrying.extend_from_slice(&[0, 1]);
+            carrying.extend_from_slice(&vec![0; alg.digest_len() + 8]);
+            carrying.extend_from_slice(&[0, 1, b'a']);
+            assert!(FolderBranch::decode(&carrying).is_err());
+        }
     }
 }

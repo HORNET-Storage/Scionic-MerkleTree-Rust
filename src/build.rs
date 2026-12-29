@@ -6,7 +6,7 @@ use crate::format::{
     check_name, ChunkRef, Chunking, Entry, ExtraData, FileList, FolderList, Kind, Record, Target,
     MAX_FOLDER_DEPTH, TIMESTAMP_KEY,
 };
-use crate::hash::Root;
+use crate::hash::{HashAlg, Root};
 use crate::intake::Intake;
 use crate::store::{Store, Stored};
 use crate::threads::{cores, with_helpers};
@@ -132,20 +132,33 @@ impl Helpers {
 pub struct Builder<'s> {
     store: &'s dyn Store,
     chunking: Chunking,
+    alg: HashAlg,
     windows: Windows,
     helpers: Arc<Helpers>,
 }
 
 impl<'s> Builder<'s> {
-    /// A builder that uses one thread for each core on a long file.
+    /// A builder that uses SHA-256 and one thread for each core on a long file.
     pub fn new(store: &'s dyn Store, chunking: Chunking) -> Self {
-        Self::sharing(store, chunking, Helpers::for_threads(0))
+        Self::with_hash(store, chunking, HashAlg::Sha256)
     }
 
-    fn sharing(store: &'s dyn Store, chunking: Chunking, helpers: Arc<Helpers>) -> Self {
+    /// A builder that hashes the tree with `alg` and uses one thread for each
+    /// core on a long file.
+    pub fn with_hash(store: &'s dyn Store, chunking: Chunking, alg: HashAlg) -> Self {
+        Self::sharing(store, chunking, alg, Helpers::for_threads(0))
+    }
+
+    fn sharing(
+        store: &'s dyn Store,
+        chunking: Chunking,
+        alg: HashAlg,
+        helpers: Arc<Helpers>,
+    ) -> Self {
         Self {
             store,
             chunking,
+            alg,
             windows: Windows::default(),
             helpers,
         }
@@ -167,6 +180,11 @@ impl<'s> Builder<'s> {
         self.chunking
     }
 
+    /// Which hash algorithm this builder uses.
+    pub fn hash(&self) -> HashAlg {
+        self.alg
+    }
+
     /// Splits everything `reader` gives into chunks, keeps the chunks and the
     /// file's list, and says what the file is. The file is never held in
     /// memory whole: only a window of it, as [`Builder::threads`] says.
@@ -184,7 +202,7 @@ impl<'s> Builder<'s> {
     pub fn file_from_bytes(&mut self, bytes: &[u8]) -> Result<Target> {
         let chunks = settled(self.chunking, &self.helpers, bytes, true);
         let mut items = Vec::with_capacity(chunks.len());
-        keep_chunks(self.store, &self.helpers, &chunks, &mut items)?;
+        keep_chunks(self.store, self.alg, &self.helpers, &chunks, &mut items)?;
         self.keep_list(items)
     }
 
@@ -209,6 +227,7 @@ impl<'s> Builder<'s> {
     fn file_from(&mut self, mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Target> {
         let store = self.store;
         let chunking = self.chunking;
+        let alg = self.alg;
         let helpers = &*self.helpers;
         let mut room = window_room(chunking, helpers.any());
         let mut behind_in_a_row = 0;
@@ -233,7 +252,7 @@ impl<'s> Builder<'s> {
                 settled_to.div_ceil(KEPT_BY_EACH).min(chunks.len())
             };
             let (kept, refilled) =
-                keep_chunks_while(store, helpers, most, &chunks, &mut items, |behind| {
+                keep_chunks_while(store, alg, helpers, most, &chunks, &mut items, |behind| {
                     carry(tail, next, room)?;
                     if ended {
                         return Ok((tail.len(), true));
@@ -259,7 +278,7 @@ impl<'s> Builder<'s> {
     /// Keeps the list of a file whose chunks are kept, and says what the
     /// file is.
     fn keep_list(&self, items: Vec<ChunkRef>) -> Result<Target> {
-        let list = FileList::new(items)?;
+        let list = FileList::new(self.alg, items)?;
         if !self.store.has(Stored::FileList, list.hash())? {
             self.store
                 .put(Stored::FileList, list.hash(), &list.encode())?;
@@ -271,7 +290,7 @@ impl<'s> Builder<'s> {
     /// may come in any order. Two entries with one name are an error.
     pub fn folder(&mut self, mut entries: Vec<Entry>) -> Result<Target> {
         entries.sort_by(|left, right| left.name().as_bytes().cmp(right.name().as_bytes()));
-        let list = FolderList::new(entries)?;
+        let list = FolderList::new(self.alg, entries)?;
         if !self.store.has(Stored::FolderList, list.hash())? {
             self.store
                 .put(Stored::FolderList, list.hash(), &list.encode())?;
@@ -287,6 +306,7 @@ impl<'s> Builder<'s> {
     /// ones a tree goes through when it is taken in, and the totals in the
     /// record are what those checks counted.
     pub fn finish(self, top: Target, extra: ExtraData) -> Result<Root> {
+        top.require_alg(self.alg)?;
         // The tree is measured with this builder's threads: the helpers that
         // are free look in the store for the chunks of a long list.
         let helping = self.helpers.take(usize::MAX);
@@ -294,7 +314,7 @@ impl<'s> Builder<'s> {
         self.helpers.give(helping);
         let record = Record::new(top, totals?, self.chunking, extra)?;
         let bytes = record.encode();
-        let root = Root::of_record(&bytes);
+        let root = Root::of_record(self.alg, &bytes);
         self.store.put(Stored::Record, root.as_hash(), &bytes)?;
         Ok(root)
     }
@@ -302,8 +322,8 @@ impl<'s> Builder<'s> {
 
 /// Hashes and keeps one chunk, and says what it is. A chunk that the store
 /// holds already is not written again.
-fn keep_chunk(store: &dyn Store, chunk: &[u8]) -> Result<ChunkRef> {
-    let item = ChunkRef::of(chunk)?;
+fn keep_chunk(store: &dyn Store, alg: HashAlg, chunk: &[u8]) -> Result<ChunkRef> {
+    let item = ChunkRef::of(alg, chunk)?;
     if !store.has(Stored::Chunk, &item.hash)? {
         store.put(Stored::Chunk, &item.hash, chunk)?;
     }
@@ -314,12 +334,13 @@ fn keep_chunk(store: &dyn Store, chunk: &[u8]) -> Result<ChunkRef> {
 /// they are to `items`, in their order. Helpers that are free take a share.
 fn keep_chunks(
     store: &dyn Store,
+    alg: HashAlg,
     helpers: &Helpers,
     chunks: &[&[u8]],
     items: &mut Vec<ChunkRef>,
 ) -> Result<()> {
     // A helper is worth starting only for a few chunks of its own.
-    keep_chunks_while(store, helpers, chunks.len() / 2, chunks, items, |_| ()).0
+    keep_chunks_while(store, alg, helpers, chunks.len() / 2, chunks, items, |_| ()).0
 }
 
 /// Hashes and keeps chunks as [`keep_chunks`] does, with up to `most`
@@ -328,6 +349,7 @@ fn keep_chunks(
 /// chunks. Gives what became of the chunks, and what `meanwhile` gave.
 fn keep_chunks_while<T>(
     store: &dyn Store,
+    alg: HashAlg,
     helpers: &Helpers,
     most: usize,
     chunks: &[&[u8]],
@@ -344,7 +366,7 @@ fn keep_chunks_while<T>(
             let Some(chunk) = chunks.get(index) else {
                 return kept;
             };
-            let item = keep_chunk(store, chunk);
+            let item = keep_chunk(store, alg, chunk);
             if item.is_err() {
                 next.store(chunks.len(), Ordering::Relaxed);
             }
@@ -498,6 +520,7 @@ pub enum Links {
 #[derive(Clone, Debug, Default)]
 pub struct BuildOptions {
     chunking: Option<Chunking>,
+    hash: HashAlg,
     extra: ExtraData,
     timestamp: bool,
     workers: usize,
@@ -513,6 +536,12 @@ impl BuildOptions {
     /// tree outside a test should be.
     pub fn chunking(mut self, chunking: Chunking) -> Self {
         self.chunking = Some(chunking);
+        self
+    }
+
+    /// Which hash algorithm builds the tree. Defaults to [`HashAlg::Sha256`].
+    pub fn hash(mut self, alg: HashAlg) -> Self {
+        self.hash = alg;
         self
     }
 
@@ -580,7 +609,7 @@ fn build_tree(
         extra.insert(TIMESTAMP_KEY, timestamp(SystemTime::now())?)?;
     }
     let metadata = fs::metadata(path).map_err(|error| io_error("look at", path, error))?;
-    let mut builder = Builder::new(store, chunking).threads(options.workers);
+    let mut builder = Builder::with_hash(store, chunking, options.hash).threads(options.workers);
     if !metadata.is_dir() {
         let top = builder.file_at(path)?;
         return builder.finish(top, extra);
@@ -589,8 +618,14 @@ fn build_tree(
     // From here on nothing is reached by its path: the folder is held open,
     // and so is every folder under it while it is read.
     let top = Held::open(path).map_err(|error| io_error("open", path, error))?;
-    let (folders, file_targets) =
-        walk_and_chunk(store, chunking, &top, options.links, options.workers)?;
+    let (folders, file_targets) = walk_and_chunk(
+        store,
+        chunking,
+        options.hash,
+        &top,
+        options.links,
+        options.workers,
+    )?;
     // A folder is found after the folder it is in, so going backwards every
     // folder is made after the folders inside it.
     let mut folder_targets: Vec<Option<Target>> = vec![None; folders.len()];
@@ -989,6 +1024,7 @@ impl Drop for Working<'_> {
 fn walk_and_chunk(
     store: &dyn Store,
     chunking: Chunking,
+    alg: HashAlg,
     top: &Arc<Held>,
     links: Links,
     threads: usize,
@@ -1002,7 +1038,7 @@ fn walk_and_chunk(
     let helpers = Helpers::new(0);
     if threads == 1 {
         // One thread walks and chunks in turn.
-        let mut builder = Builder::sharing(store, chunking, helpers);
+        let mut builder = Builder::sharing(store, chunking, alg, helpers);
         let mut targets = Vec::new();
         let (folders, _) = walk(top, links, &mut |batch| {
             for (index, name) in &batch.files {
@@ -1020,7 +1056,7 @@ fn walk_and_chunk(
     let waiting = Waiting::new();
     let work = || -> Result<Vec<(usize, Target)>> {
         let _working = Working(&waiting);
-        let mut builder = Builder::sharing(store, chunking, Arc::clone(&helpers));
+        let mut builder = Builder::sharing(store, chunking, alg, Arc::clone(&helpers));
         let mut done = Vec::new();
         let mut first_error = None;
         while let Some(batch) = waiting.next() {
@@ -1216,7 +1252,7 @@ mod tests {
         mut asked: impl FnMut(usize, usize),
     ) {
         let chunking = Chunking::fixed(CHUNK as u32).unwrap();
-        let mut builder = Builder::sharing(store, chunking, helpers);
+        let mut builder = Builder::sharing(store, chunking, HashAlg::Sha256, helpers);
         // Windows as long as they get, as a builder has them after a long
         // file: each read then asks for all that the window may hold.
         let longest = window_room(chunking, true);

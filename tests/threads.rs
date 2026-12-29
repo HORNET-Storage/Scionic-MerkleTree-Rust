@@ -5,8 +5,8 @@ mod support;
 
 use scionic_merkletree::{
     build, export, fetch, import, read_file, read_range, record_of, refused_frame, verify_with,
-    Builder, ChunkRef, Chunking, Error, ExtraData, Hash, Intake, MemoryStore, Refusal, Request,
-    Responder, Result, Root, Store, Stored, VerifyOptions, BUNDLE_MAGIC, FRAME_CHUNK,
+    Builder, ChunkRef, Chunking, Error, ExtraData, Hash, HashAlg, Intake, MemoryStore, Refusal,
+    Request, Responder, Result, Root, Store, Stored, VerifyOptions, BUNDLE_MAGIC, FRAME_CHUNK,
 };
 use std::collections::HashSet;
 use std::io::{self, Read};
@@ -103,7 +103,9 @@ impl Store for Refusing {
 #[test]
 fn a_chunk_that_cannot_be_kept_stops_the_file_whoever_was_keeping_it() {
     let data = bytes("threads-refused", 100_000);
-    let refused = ChunkRef::of(&data[64_000..64_016]).unwrap().hash;
+    let refused = ChunkRef::of(HashAlg::Sha256, &data[64_000..64_016])
+        .unwrap()
+        .hash;
     for threads in [1, 8] {
         let store = Refusing {
             inner: MemoryStore::new(),
@@ -134,7 +136,9 @@ fn the_failure_that_is_told_is_the_one_that_happened() {
         let data = bytes(&format!("failure-{number}"), 64);
         write(folder.join(format!("file-{number:02}")), &data).unwrap();
     }
-    let refused = ChunkRef::of(&bytes("failure-40", 64)[..16]).unwrap().hash;
+    let refused = ChunkRef::of(HashAlg::Sha256, &bytes("failure-40", 64)[..16])
+        .unwrap()
+        .hash;
     for workers in [1, 2, 8] {
         let store = Refusing {
             inner: MemoryStore::new(),
@@ -279,7 +283,7 @@ fn a_chunk_refused_among_others_is_what_is_told_and_nothing_false_is_kept() {
         assert_eq!(held.as_deref(), Some(kept.as_slice()));
     }
     for &place in &places[..2] {
-        let hash = Hash::of(&frames[place][1..]);
+        let hash = Hash::of(HashAlg::Sha256, &frames[place][1..]);
         assert!(store.has(Stored::Chunk, &hash).unwrap());
     }
     // The tree is made whole from what is held.
@@ -330,7 +334,7 @@ impl Store for RefusingOnce {
 fn a_chunk_that_a_store_cannot_keep_is_wanted_still() {
     let (source, root, frames) = long_tree("threads-refused-once");
     let places = chunk_places(&frames);
-    let refused = Hash::of(&frames[places[1]][1..]);
+    let refused = Hash::of(HashAlg::Sha256, &frames[places[1]][1..]);
     let not_yet = |result: &Result<_>| {
         matches!(
             result,
@@ -461,7 +465,7 @@ fn what_a_store_holds_of_a_long_list_is_found_as_one_thread_finds_it() {
     };
     let mut lacking = 0;
     for (number, chunk) in chunks.iter().enumerate() {
-        let hash = Hash::of(chunk);
+        let hash = Hash::of(HashAlg::Sha256, chunk);
         if number % 3 == 0 {
             lacking += 1;
         } else if number == 500 {
@@ -483,8 +487,14 @@ fn the_failure_told_of_a_long_list_is_that_of_its_first_chunk_that_fails() {
     let store = Slow {
         inner: lists_of(&source),
         unsure: vec![
-            (Hash::of(&chunks[900]), "the second chunk it cannot tell of"),
-            (Hash::of(&chunks[100]), "the first chunk it cannot tell of"),
+            (
+                Hash::of(HashAlg::Sha256, &chunks[900]),
+                "the second chunk it cannot tell of",
+            ),
+            (
+                Hash::of(HashAlg::Sha256, &chunks[100]),
+                "the first chunk it cannot tell of",
+            ),
         ],
     };
     let result = Intake::new(&store, root).map(|_| ());
@@ -568,7 +578,7 @@ fn a_bundle_ends_at_the_first_chunk_that_is_damaged_or_missing() {
     // The chunks are read and checked ahead, several at once, and written
     // in order: what comes out is the bundle up to the bad chunk.
     for bad in [places[0], places[2], places[places.len() - 1]] {
-        let hash = Hash::of(&frames[bad][1..]);
+        let hash = Hash::of(HashAlg::Sha256, &frames[bad][1..]);
         let before = bundle_of(&frames[..bad]);
 
         let damaged = damaged_copy(&source, &hash);
@@ -606,7 +616,7 @@ fn a_long_file_is_read_back_whole_and_stops_at_a_damaged_chunk() {
 
     // Read and checked ahead, written in order: the bytes before the damaged
     // chunk come out, and nothing from it on.
-    let damaged = damaged_copy(&source, &Hash::of(&frames[places[2]][1..]));
+    let damaged = damaged_copy(&source, &Hash::of(HashAlg::Sha256, &frames[places[2]][1..]));
     let mut out = Vec::new();
     let result = read_file(&damaged, &file, &mut out);
     assert!(matches!(result, Err(Error::Corrupt { .. })), "{result:?}");
@@ -709,7 +719,7 @@ fn a_long_file_that_cannot_be_read_or_kept_whole_has_no_list() {
 
         // The store will not keep a chunk of the first window.
         let chunks = Chunking::FastCdcV1.cut(&data);
-        let refused = ChunkRef::of(chunks[2]).unwrap().hash;
+        let refused = ChunkRef::of(HashAlg::Sha256, chunks[2]).unwrap().hash;
         let store = Refusing {
             inner: MemoryStore::new(),
             refused,
@@ -746,7 +756,7 @@ fn damage(frame: &mut [u8]) {
 fn bad_peer(store: &MemoryStore, bad: Option<Hash>, overlong_at: Option<u64>) -> TestPeer<'_> {
     TestPeer::tampering(store, move |request, mut answer| {
         for frame in &mut answer {
-            if frame[0] == FRAME_CHUNK && Some(Hash::of(&frame[1..])) == bad {
+            if frame[0] == FRAME_CHUNK && Some(Hash::of(HashAlg::Sha256, &frame[1..])) == bad {
                 damage(frame);
             }
         }
@@ -778,7 +788,7 @@ fn a_bad_chunk_taken_in_while_more_come_is_what_is_told() {
     // In the first batch, which is taken in while the second comes; in the
     // second; and the last chunk, in the last batch.
     for bad in [100, 2_000, places.len() - 1] {
-        let hash = Hash::of(&frames[places[bad]][1..]);
+        let hash = Hash::of(HashAlg::Sha256, &frames[places[bad]][1..]);
         let mut forged = frames.clone();
         damage(&mut forged[places[bad]]);
         let imported = MemoryStore::new();
@@ -800,7 +810,7 @@ fn a_bad_chunk_taken_in_while_more_come_is_what_is_told() {
                 assert!(source.get(kind, &hash).unwrap().as_deref() == Some(kept.as_slice()));
             }
             for &place in &places[..bad] {
-                let hash = Hash::of(&frames[place][1..]);
+                let hash = Hash::of(HashAlg::Sha256, &frames[place][1..]);
                 assert!(store.has(Stored::Chunk, &hash).unwrap(), "chunk {bad}");
             }
             assert!(!store.has(Stored::Chunk, &hash).unwrap());
@@ -814,7 +824,7 @@ fn a_failure_after_a_bad_chunk_that_is_being_taken_in_is_not_what_is_told() {
     let places = chunk_places(&frames);
     // Chunk 100 is in the first batch, which is taken in while the second
     // comes, and the failure comes in the second, at chunk 1,500.
-    let bad = Hash::of(&frames[places[100]][1..]);
+    let bad = Hash::of(HashAlg::Sha256, &frames[places[100]][1..]);
     let mut forged = frames.clone();
     damage(&mut forged[places[100]]);
     let fails_at = bundle_of(&frames[..places[1_500]]).len();
@@ -893,17 +903,18 @@ fn a_responder_that_reads_chunks_ahead_answers_as_one_that_does_not() {
     let not_held = refused_frame(Refusal::NotHeld);
     // The third chunk is not held: the answer is the two before it and a
     // refusal, and nothing after.
-    let missing = damaged_copy(&source, &Hash::of(&chunks[2][1..]));
+    let missing = damaged_copy(&source, &Hash::of(HashAlg::Sha256, &chunks[2][1..]));
     missing
-        .remove(Stored::Chunk, &Hash::of(&chunks[2][1..]))
+        .remove(Stored::Chunk, &Hash::of(HashAlg::Sha256, &chunks[2][1..]))
         .unwrap();
     // The third chunk is held with another length than its list gives: it
     // cannot be the chunk, and the answer is the same.
     let third = &chunks[2][1..];
-    let shortened = damaged_copy(&source, &Hash::of(third));
-    shortened.remove(Stored::Chunk, &Hash::of(third)).unwrap();
+    let third_hash = Hash::of(HashAlg::Sha256, third);
+    let shortened = damaged_copy(&source, &third_hash);
+    shortened.remove(Stored::Chunk, &third_hash).unwrap();
     shortened
-        .put(Stored::Chunk, &Hash::of(third), &third[..third.len() - 1])
+        .put(Stored::Chunk, &third_hash, &third[..third.len() - 1])
         .unwrap();
     let mut cut_short = chunks[..2].to_vec();
     cut_short.push(not_held.clone());
@@ -1001,18 +1012,21 @@ fn what_a_store_reads_into_memory_of_its_own_is_checked_as_what_it_lends() {
     // By default, a thing is read into memory as long as it is, and only
     // its length is told for memory of another length.
     let store = MemoryStore::new();
-    store
-        .put(Stored::Chunk, &Hash::of(b"held"), b"held")
-        .unwrap();
+    let held = Hash::of(HashAlg::Sha256, b"held");
+    store.put(Stored::Chunk, &held, b"held").unwrap();
     let mut into = *b"....";
-    let length = store.read_into(Stored::Chunk, &Hash::of(b"held"), &mut into);
+    let length = store.read_into(Stored::Chunk, &held, &mut into);
     assert_eq!(length.unwrap(), Some(4));
     assert_eq!(&into, b"held");
     let mut longer = *b".....";
-    let length = store.read_into(Stored::Chunk, &Hash::of(b"held"), &mut longer);
+    let length = store.read_into(Stored::Chunk, &held, &mut longer);
     assert_eq!(length.unwrap(), Some(4));
     assert_eq!(&longer, b".....");
-    let length = store.read_into(Stored::Chunk, &Hash::of(b"not held"), &mut into);
+    let length = store.read_into(
+        Stored::Chunk,
+        &Hash::of(HashAlg::Sha256, b"not held"),
+        &mut into,
+    );
     assert_eq!(length.unwrap(), None);
 
     let (source, root, frames) = long_tree("threads-read-into");
@@ -1039,7 +1053,7 @@ fn what_a_store_reads_into_memory_of_its_own_is_checked_as_what_it_lends() {
     assert!(contents(&fetched) == contents(&source));
 
     // A chunk it reads damaged is found, whoever reads it.
-    let bad = Hash::of(&frames[places[2]][1..]);
+    let bad = Hash::of(HashAlg::Sha256, &frames[places[2]][1..]);
     let mut damaged = copy();
     damaged.damaged = Some(bad);
     let mut out = Vec::new();

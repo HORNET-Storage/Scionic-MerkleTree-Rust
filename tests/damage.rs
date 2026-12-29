@@ -6,9 +6,9 @@ mod support;
 
 use scionic_merkletree::{
     fetch, file_of, lookup, verify, verify_with, ChunkRef, Error, ExtraData, FileList, Hash,
-    Intake, MemoryStore, Record, Root, Store, Stored, Totals, VerifyOptions,
+    HashAlg, Intake, MemoryStore, Record, Root, Store, Stored, Totals, VerifyOptions,
 };
-use support::{bytes, sample_tree, small_chunks, TestPeer};
+use support::{bytes, sample_tree, sample_tree_with_hash, small_chunks, TestPeer};
 
 /// Puts other bytes under a hash that the store holds already.
 fn swap(store: &MemoryStore, kind: Stored, hash: &Hash, bytes: &[u8]) {
@@ -120,15 +120,15 @@ fn damage_is_removed_when_asked_and_a_fetch_makes_the_tree_whole() {
 fn a_list_that_lies_about_a_chunk_cannot_cost_a_store_the_chunk() {
     // A sound chunk of 16 bytes, and a file's list that gives it 15.
     let whole = bytes("sound", 16);
-    let item = ChunkRef::of(&whole).unwrap();
-    let lying = FileList::new(vec![ChunkRef { length: 15, ..item }]).unwrap();
+    let item = ChunkRef::of(HashAlg::Sha256, &whole).unwrap();
+    let lying = FileList::new(HashAlg::Sha256, vec![ChunkRef { length: 15, ..item }]).unwrap();
     let totals = Totals {
         chunks: 1,
         chunk_bytes: 15,
         list_bytes: 36,
     };
     let record = Record::new(lying.target(), totals, small_chunks(), ExtraData::new()).unwrap();
-    let root = Root::of_record(&record.encode());
+    let root = Root::of_record(HashAlg::Sha256, &record.encode());
     let forger = MemoryStore::new();
     forger
         .put(Stored::Record, root.as_hash(), &record.encode())
@@ -161,4 +161,31 @@ fn a_list_that_lies_about_a_chunk_cannot_cost_a_store_the_chunk() {
         Err(Error::SizeMismatch { .. })
     ));
     assert!(forger.has(Stored::Chunk, &item.hash).unwrap());
+}
+
+#[test]
+fn sha3_512_damage_is_found_and_mended() {
+    let (_temp, source, root) = sample_tree_with_hash("damage-sha3", HashAlg::Sha3_512);
+    let dest = MemoryStore::new();
+    fetch(&dest, &root, &mut TestPeer::new(&source)).unwrap();
+    verify(&dest, &root).unwrap();
+    let model = lookup(&dest, &root, "weights/model.bin")
+        .unwrap()
+        .unwrap()
+        .target();
+    let chunk = file_of(&dest, &model).unwrap().items()[2];
+    swap(&dest, Stored::Chunk, &chunk.hash, &bytes("rot-sha3", 16));
+    match verify(&dest, &root) {
+        Err(Error::Corrupt { what, hash }) => {
+            assert_eq!(what, "a stored chunk");
+            assert_eq!(hash, chunk.hash);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        verify_with(&dest, &root, VerifyOptions::new().discard_damaged(true)),
+        Err(Error::Missing { .. })
+    ));
+    fetch(&dest, &root, &mut TestPeer::new(&source)).unwrap();
+    verify(&dest, &root).unwrap();
 }

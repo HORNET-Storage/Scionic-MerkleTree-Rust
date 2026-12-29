@@ -10,14 +10,16 @@ mod support;
 
 use scionic_merkletree::{
     export, fetch, file_of, folder_of, import, lookup, read_file, verify, Builder, Entry, Error,
-    ExtraData, FileBranch, FileList, FolderBranch, FolderList, Frame, Hash, Intake, Kind,
+    ExtraData, FileBranch, FileList, FolderBranch, FolderList, Frame, Hash, HashAlg, Intake, Kind,
     MemoryStore, Record, Remote, Request, Responder, Result, Root, Store, Stored, Summary, Target,
     Totals, FRAME_CHUNK, FRAME_FILE_BRANCH, FRAME_FILE_LIST, FRAME_FOLDER_BRANCH,
     FRAME_FOLDER_LIST, FRAME_RECORD,
 };
 use std::cell::Cell;
 use support::oracle;
-use support::{bytes, contents, sample_tree, small_chunks, ScriptedPeer, TestPeer};
+use support::{
+    bytes, contents, sample_tree, sample_tree_with_hash, small_chunks, ScriptedPeer, TestPeer,
+};
 
 fn target_at(store: &MemoryStore, root: &Root, path: &str) -> Target {
     lookup(store, root, path).unwrap().unwrap().target()
@@ -34,13 +36,16 @@ fn entry(name: &str, target: Target) -> Entry {
 /// Everything a store holds has to be what its hash says it is.
 fn assert_clean(store: &MemoryStore) {
     for (kind, hash, bytes) in contents(store) {
+        let alg = hash.alg();
         match kind {
-            Stored::Chunk => assert_eq!(Hash::of(&bytes), hash),
-            Stored::FileList => assert_eq!(*FileList::decode(&bytes).unwrap().hash(), hash),
-            Stored::FolderList => assert_eq!(*FolderList::decode(&bytes).unwrap().hash(), hash),
+            Stored::Chunk => assert_eq!(Hash::of(alg, &bytes), hash),
+            Stored::FileList => assert_eq!(*FileList::decode(alg, &bytes).unwrap().hash(), hash),
+            Stored::FolderList => {
+                assert_eq!(*FolderList::decode(alg, &bytes).unwrap().hash(), hash);
+            }
             Stored::Record => {
-                assert_eq!(*Root::of_record(&bytes).as_hash(), hash);
-                Record::decode(&bytes).unwrap();
+                assert_eq!(*Root::of_record(alg, &bytes).as_hash(), hash);
+                assert_eq!(Record::decode(&bytes).unwrap().alg(), alg);
             }
         }
     }
@@ -108,50 +113,56 @@ fn every_byte_of_a_branch_is_covered_by_the_hash_it_is_held_against() {
     // show the same thing, and that byte would be nobody's to vouch for. So
     // every byte of every branch of a list of nine is changed here, one at a
     // time, in its lowest bit and in its highest.
-    let store = MemoryStore::new();
-    let mut builder = Builder::new(&store, small_chunks());
-    let file = builder.file_from_bytes(&bytes("covered", 9 * 16)).unwrap();
-    let entries: Vec<Entry> = (0..9)
-        .map(|index| entry(&format!("n{index:02}"), file))
-        .collect();
-    let folder = builder.folder(entries).unwrap();
-    let file_list = file_of(&store, &file).unwrap();
-    let folder_list = folder_of(&store, &folder).unwrap();
-    assert_eq!((file_list.count(), folder_list.count()), (9, 9));
-    fn each_change(branch: &[u8], what: &str, taken: impl Fn(&[u8]) -> bool) {
-        assert!(taken(branch), "{what}: as it was made");
-        for at in 0..branch.len() {
-            for bit in [0x01, 0x80] {
-                let mut changed = branch.to_vec();
-                changed[at] ^= bit;
-                assert!(!taken(&changed), "{what}: byte {at} of {}", branch.len());
+    for alg in [HashAlg::Sha256, HashAlg::Sha3_512] {
+        let store = MemoryStore::new();
+        let mut builder = Builder::with_hash(&store, small_chunks(), alg);
+        let file = builder.file_from_bytes(&bytes("covered", 9 * 16)).unwrap();
+        let entries: Vec<Entry> = (0..9)
+            .map(|index| entry(&format!("n{index:02}"), file))
+            .collect();
+        let folder = builder.folder(entries).unwrap();
+        let file_list = file_of(&store, &file).unwrap();
+        let folder_list = folder_of(&store, &folder).unwrap();
+        assert_eq!((file_list.count(), folder_list.count()), (9, 9));
+        fn each_change(branch: &[u8], what: &str, taken: impl Fn(&[u8]) -> bool) {
+            assert!(taken(branch), "{what}: as it was made");
+            for at in 0..branch.len() {
+                for bit in [0x01, 0x80] {
+                    let mut changed = branch.to_vec();
+                    changed[at] ^= bit;
+                    assert!(!taken(&changed), "{what}: byte {at} of {}", branch.len());
+                }
             }
         }
-    }
-    for start in 0..9_u64 {
-        for end in start + 1..=9 {
-            let branch = folder_list.open(start, end).unwrap().encode();
-            each_change(&branch, &format!("entries {start}..{end}"), |bytes| {
-                FolderBranch::decode(bytes)
-                    .and_then(|branch| branch.check(&folder))
-                    .is_ok()
-            });
-            let branch = file_list.open(start, end).unwrap().encode();
-            each_change(&branch, &format!("chunks {start}..{end}"), |bytes| {
-                FileBranch::decode(bytes)
-                    .and_then(|branch| branch.check(&file, None))
-                    .is_ok()
-            });
+        for start in 0..9_u64 {
+            for end in start + 1..=9 {
+                let branch = folder_list.open(start, end).unwrap().encode();
+                each_change(&branch, &format!("{alg} entries {start}..{end}"), |bytes| {
+                    FolderBranch::decode(bytes)
+                        .and_then(|branch| branch.check(&folder))
+                        .is_ok()
+                });
+                let branch = file_list.open(start, end).unwrap().encode();
+                each_change(&branch, &format!("{alg} chunks {start}..{end}"), |bytes| {
+                    FileBranch::decode(bytes)
+                        .and_then(|branch| branch.check(&file, None))
+                        .is_ok()
+                });
+            }
         }
-    }
-    // The answer to a name is a branch too, whether the name is there or not.
-    for name in ["n00", "n04", "n08", "a", "n04x", "z"] {
-        let answer = folder_list.open_name(name).unwrap().encode();
-        each_change(&answer, &format!("the answer for {name:?}"), |bytes| {
-            FolderBranch::decode(bytes)
-                .and_then(|branch| branch.check_name(&folder, name).map(|_| ()))
-                .is_ok()
-        });
+        // The answer to a name is a branch too, whether the name is there or not.
+        for name in ["n00", "n04", "n08", "a", "n04x", "z"] {
+            let answer = folder_list.open_name(name).unwrap().encode();
+            each_change(
+                &answer,
+                &format!("{alg} the answer for {name:?}"),
+                |bytes| {
+                    FolderBranch::decode(bytes)
+                        .and_then(|branch| branch.check_name(&folder, name).map(|_| ()))
+                        .is_ok()
+                },
+            );
+        }
     }
 }
 
@@ -161,7 +172,7 @@ fn a_made_up_child_under_a_folder_or_a_file_is_refused() {
     let weights = target_at(&source, &root, "weights");
     let model = target_at(&source, &root, "weights/model.bin");
     let made_up = oracle::Entry::file("zz-made-up", oracle::sha(&[b"made up"]), 7);
-    let made_up_item = oracle::Item::of(b"a made-up chunk");
+    let made_up_item = oracle::Item::of(HashAlg::Sha256, b"a made-up chunk");
 
     // One more entry at the end of a folder's list, one more item at the
     // end of a file's list, and one less of each.
@@ -185,9 +196,11 @@ fn a_made_up_child_under_a_folder_or_a_file_is_refused() {
         (
             "an entry less",
             Box::new(|frame| {
-                let list = FolderList::decode(&frame[1..]).ok()?;
+                let list = FolderList::decode(HashAlg::Sha256, &frame[1..]).ok()?;
                 let (_, rest) = list.entries().split_last()?;
-                let shorter = FolderList::new(rest.to_vec()).unwrap().encode();
+                let shorter = FolderList::new(HashAlg::Sha256, rest.to_vec())
+                    .unwrap()
+                    .encode();
                 (frame[0] == FRAME_FOLDER_LIST).then(|| frame_with(FRAME_FOLDER_LIST, &shorter))
             }),
         ),
@@ -234,14 +247,14 @@ fn a_made_up_child_under_a_folder_or_a_file_is_refused() {
         .map(|entry| oracle::Entry {
             kind: if entry.kind() == Kind::File { 1 } else { 2 },
             size: entry.size(),
-            hash: *entry.hash().as_bytes(),
+            hash: entry.hash().as_bytes().to_vec(),
             name: entry.name().as_bytes().to_vec(),
             extra: Vec::new(),
         })
         .collect();
     four.push(made_up.clone());
     for (start, end) in [(0, 4), (3, 4), (0, 1)] {
-        let forged = oracle::folder_branch_frame(&four, start, end);
+        let forged = oracle::folder_branch_frame(HashAlg::Sha256, &four, start, end);
         let Frame::FolderBranch(branch) = Frame::decode(&forged).unwrap() else {
             panic!("no branch");
         };
@@ -250,7 +263,7 @@ fn a_made_up_child_under_a_folder_or_a_file_is_refused() {
     }
     let mut peer = TestPeer::tampering(&source, move |request, frames| {
         if request[0] == 0x33 {
-            vec![oracle::folder_branch_frame(&four, 3, 4)]
+            vec![oracle::folder_branch_frame(HashAlg::Sha256, &four, 3, 4)]
         } else {
             frames
         }
@@ -266,13 +279,13 @@ fn a_made_up_child_under_a_folder_or_a_file_is_refused() {
         .items()
         .iter()
         .map(|item| oracle::Item {
-            hash: *item.hash.as_bytes(),
+            hash: item.hash.as_bytes().to_vec(),
             length: item.length,
         })
         .collect();
     longer.push(made_up_item);
     for (start, end) in [(0, 64), (63, 64), (5, 6)] {
-        let forged = oracle::file_branch_frame(&longer, start, end);
+        let forged = oracle::file_branch_frame(HashAlg::Sha256, &longer, start, end);
         let branch = FileBranch::decode(&forged[1..]).unwrap();
         assert!(branch.check(&model, None).is_err(), "{start}..{end}");
     }
@@ -296,21 +309,21 @@ fn a_real_childs_branch_does_not_carry_another_child() {
     );
     let honest = honest.encode();
 
-    // The entry that is shown starts 20 bytes into the branch: its kind, its
-    // size, its hash, and then its name.
+    // The entry that is shown starts 21 bytes into the branch (1 alg + 8 count
+    // + 8 start + 4 shown): its kind, its size, its hash, and then its name.
     let with = |at: usize, value: u8| {
         let mut forged = honest.clone();
         forged[at] = value;
         FolderBranch::decode(&forged)
             .and_then(|branch| branch.check_name(&weights, "model.bin").map(|_| ()))
     };
-    assert!(with(20, 2).is_err(), "the file shown as a folder");
-    assert!(with(28, honest[28] ^ 1).is_err(), "another size");
-    assert!(with(29, honest[29] ^ 1).is_err(), "another hash");
-    assert!(with(60, honest[60] ^ 1).is_err(), "another hash");
-    assert!(with(63, b'n').is_err(), "another name");
-    assert!(with(15, honest[15] ^ 1).is_err(), "another place");
-    assert!(with(7, honest[7] + 1).is_err(), "another count");
+    assert!(with(21, 2).is_err(), "the file shown as a folder");
+    assert!(with(29, honest[29] ^ 1).is_err(), "another size");
+    assert!(with(30, honest[30] ^ 1).is_err(), "another hash");
+    assert!(with(61, honest[61] ^ 1).is_err(), "another hash");
+    assert!(with(64, b'n').is_err(), "another name");
+    assert!(with(16, honest[16] ^ 1).is_err(), "another place");
+    assert!(with(8, honest[8] + 1).is_err(), "another count");
 
     // The neighbour's branch, with the neighbour passed off under the name
     // that was asked for, and the branch of the wrong place as proof that
@@ -322,12 +335,12 @@ fn a_real_childs_branch_does_not_carry_another_child() {
         .map(|entry| oracle::Entry {
             kind: if entry.kind() == Kind::File { 1 } else { 2 },
             size: entry.size(),
-            hash: *entry.hash().as_bytes(),
+            hash: entry.hash().as_bytes().to_vec(),
             name: entry.name().as_bytes().to_vec(),
             extra: Vec::new(),
         })
         .collect();
-    let leaves = oracle::folder_leaves(&entries);
+    let leaves = oracle::folder_leaves(HashAlg::Sha256, &entries);
     for place in 0..3_usize {
         for name in [
             "model.bin",
@@ -339,11 +352,12 @@ fn a_real_childs_branch_does_not_carry_another_child() {
         ] {
             asked.set(name);
             // As the place really is: right only when it is the name's place.
-            let plain = oracle::folder_branch_frame(&entries, place, place + 1);
+            let plain = oracle::folder_branch_frame(HashAlg::Sha256, &entries, place, place + 1);
             // With the entry renamed to what was asked for.
             let mut renamed = entries[place].clone();
             renamed.name = name.as_bytes().to_vec();
             let passed_off = oracle::folder_branch_frame_as(
+                HashAlg::Sha256,
                 3,
                 place as u64,
                 &[renamed],
@@ -385,7 +399,7 @@ fn a_real_childs_branch_does_not_carry_another_child() {
             .unwrap(),
         96
     );
-    for at in [20, 51, 52, 55] {
+    for at in [21, 52, 53, 56] {
         let mut forged = branch.clone();
         forged[at] ^= 1;
         let checked = FileBranch::decode(&forged).and_then(|branch| branch.check(&model, None));
@@ -453,7 +467,7 @@ fn a_file_is_never_taken_for_a_folder_nor_a_list_for_a_chunk() {
     assert_eq!(list.entries()[1].name(), "empty.bin");
     assert_eq!(flipped[before], 1);
     flipped[before] = 2;
-    assert!(FolderList::decode(&flipped).is_ok());
+    assert!(FolderList::decode(HashAlg::Sha256, &flipped).is_ok());
     let flipped = frame_with(FRAME_FOLDER_LIST, &flipped);
     let (result, _dest) = fetch_tampered(&source, &root, move |request, frames| {
         if request[0] == 0x31 {
@@ -473,7 +487,7 @@ fn a_file_is_never_taken_for_a_folder_nor_a_list_for_a_chunk() {
     let odd_root = builder.finish(odd, ExtraData::new()).unwrap();
     let dest = MemoryStore::new();
     fetch(&dest, &odd_root, &mut TestPeer::new(&store)).unwrap();
-    let plain = Hash::of(&list_bytes);
+    let plain = Hash::of(HashAlg::Sha256, &list_bytes);
     assert!(dest.has(Stored::Chunk, &plain).unwrap());
     assert!(!dest.has(Stored::FileList, &plain).unwrap());
     assert!(!dest.has(Stored::FileList, &model.hash).unwrap());
@@ -743,7 +757,9 @@ fn a_file_never_comes_back_short() {
     let (result, dest) = fetch_tampered(&source, &root, move |_, frames| {
         frames
             .into_iter()
-            .filter(|frame| frame[0] != FRAME_CHUNK || Hash::of(&frame[1..]) != last.hash)
+            .filter(|frame| {
+                frame[0] != FRAME_CHUNK || Hash::of(HashAlg::Sha256, &frame[1..]) != last.hash
+            })
             .collect()
     });
     assert!(matches!(result, Err(Error::Peer { .. })));
@@ -760,7 +776,7 @@ fn a_file_never_comes_back_short() {
         frames
             .into_iter()
             .map(|mut frame| {
-                if frame[0] == FRAME_CHUNK && Hash::of(&frame[1..]) == last.hash {
+                if frame[0] == FRAME_CHUNK && Hash::of(HashAlg::Sha256, &frame[1..]) == last.hash {
                     frame.pop();
                 }
                 frame
@@ -774,7 +790,7 @@ fn a_file_never_comes_back_short() {
     let shorter: Vec<oracle::Item> = list.items()[..62]
         .iter()
         .map(|item| oracle::Item {
-            hash: *item.hash.as_bytes(),
+            hash: item.hash.as_bytes().to_vec(),
             length: item.length,
         })
         .collect();
@@ -789,7 +805,7 @@ fn a_file_never_comes_back_short() {
             },
         );
     assert!(matches!(result, Err(Error::NotWanted { .. })));
-    let shorter_branch = oracle::file_branch_frame(&shorter, 0, 62);
+    let shorter_branch = oracle::file_branch_frame(HashAlg::Sha256, &shorter, 0, 62);
     let mut peer = TestPeer::tampering(&source, move |request, frames| {
         if request[0] == 0x36 {
             vec![shorter_branch.clone()]
@@ -838,20 +854,21 @@ fn one_name_has_one_place_in_a_folder() {
             .enumerate()
             .map(|(place, name)| oracle::Entry::file(name, hash(&format!("{name}{place}")), 1))
             .collect();
-        let (folder_hash, size) = oracle::folder_hash(&entries);
+        let (folder_hash, size) = oracle::folder_hash(HashAlg::Sha256, &entries);
         let folder = Target {
             kind: Kind::Folder,
-            hash: Hash::from_bytes(folder_hash),
+            hash: Hash::from_slice(HashAlg::Sha256, &folder_hash).unwrap(),
             size,
         };
         let record = oracle::record_bytes(
+            HashAlg::Sha256,
             2,
             size,
             &folder_hash,
             (0, 0, oracle::folder_list_bytes(&entries).len() as u64),
             &oracle::chunking_tag("fixed-16"),
         );
-        let root = Root::of_record(&record);
+        let root = Root::of_record(HashAlg::Sha256, &record);
 
         // Whole, the list is refused as soon as it is read.
         let whole = frame_with(FRAME_FOLDER_LIST, &oracle::folder_list_bytes(&entries));
@@ -878,6 +895,7 @@ fn one_name_has_one_place_in_a_folder() {
                             vec![record.clone()]
                         } else {
                             vec![oracle::folder_branch_frame(
+                                HashAlg::Sha256,
                                 &entries,
                                 place.get(),
                                 place.get() + 1,
@@ -900,7 +918,7 @@ fn one_name_has_one_place_in_a_folder() {
         // at its name's one place: never a branch that shows a name twice.
         for start in 0..entries.len() {
             for end in start + 1..=entries.len() {
-                let frame = oracle::folder_branch_frame(&entries, start, end);
+                let frame = oracle::folder_branch_frame(HashAlg::Sha256, &entries, start, end);
                 let Ok(Frame::FolderBranch(branch)) = Frame::decode(&frame) else {
                     continue;
                 };
@@ -921,63 +939,76 @@ fn no_place_exists_beyond_the_count_and_a_fork_is_no_leaf() {
     let chunks: Vec<Vec<u8>> = (0..5)
         .map(|index| bytes(&format!("p{index}"), 16))
         .collect();
-    let items: Vec<oracle::Item> = chunks.iter().map(|chunk| oracle::Item::of(chunk)).collect();
-    let (hash, size) = oracle::file_hash(&items);
+    let items: Vec<oracle::Item> = chunks
+        .iter()
+        .map(|chunk| oracle::Item::of(HashAlg::Sha256, chunk))
+        .collect();
+    let (hash, size) = oracle::file_hash(HashAlg::Sha256, &items);
     let file = Target {
         kind: Kind::File,
-        hash: Hash::from_bytes(hash),
+        hash: Hash::from_slice(HashAlg::Sha256, &hash).unwrap(),
         size,
     };
     let check =
         |frame: &[u8]| FileBranch::decode(&frame[1..]).and_then(|branch| branch.check(&file, None));
-    assert_eq!(check(&oracle::file_branch_frame(&items, 4, 5)).unwrap(), 64);
+    assert_eq!(
+        check(&oracle::file_branch_frame(HashAlg::Sha256, &items, 4, 5)).unwrap(),
+        64
+    );
 
     // The last chunk, shown again at the place after the last. A tree that
     // fills up a level by repeating its last leaf would take this.
-    let carried = oracle::file_leaves(&items).carried(4, 5);
+    let carried = oracle::file_leaves(HashAlg::Sha256, &items).carried(4, 5);
     for (count, start) in [(5, 5), (6, 5), (6, 4), (4, 4), (8, 7)] {
-        let forged = oracle::file_branch_frame_as(count, start, &items[4..], &carried);
+        let forged =
+            oracle::file_branch_frame_as(HashAlg::Sha256, count, start, &items[4..], &carried);
         assert!(check(&forged).is_err(), "as {count} chunks, at {start}");
     }
     // A file of six chunks whose sixth is the fifth again is another file.
     let mut six = items.clone();
     six.push(items[4].clone());
-    assert_ne!(oracle::file_hash(&six).0, hash);
+    assert_ne!(oracle::file_hash(HashAlg::Sha256, &six).0, hash);
     assert_ne!(
-        oracle::file_leaves(&six).top().0,
-        oracle::file_leaves(&items).top().0
+        oracle::file_leaves(HashAlg::Sha256, &six).top().0,
+        oracle::file_leaves(HashAlg::Sha256, &items).top().0
     );
     for (start, end) in [(0, 6), (5, 6), (4, 5)] {
-        assert!(check(&oracle::file_branch_frame(&six, start, end)).is_err());
+        assert!(check(&oracle::file_branch_frame(
+            HashAlg::Sha256,
+            &six,
+            start,
+            end
+        ))
+        .is_err());
     }
 
     // A fork passed off as a chunk: a file of two "chunks" that are the
     // two forks under the top of a file of four.
     let four = &items[..4];
-    let leaves = oracle::file_leaves(four);
-    let (four_hash, four_size) = oracle::file_hash(four);
+    let leaves = oracle::file_leaves(HashAlg::Sha256, four);
+    let (four_hash, four_size) = oracle::file_hash(HashAlg::Sha256, four);
     let four_file = Target {
         kind: Kind::File,
-        hash: Hash::from_bytes(four_hash),
+        hash: Hash::from_slice(HashAlg::Sha256, &four_hash).unwrap(),
         size: four_size,
     };
     let forks: Vec<oracle::Item> = [leaves.node(0, 2), leaves.node(2, 2)]
         .iter()
         .map(|(hash, size)| oracle::Item {
-            hash: *hash,
+            hash: hash.clone(),
             length: *size as u32,
         })
         .collect();
-    let as_two = oracle::file_branch_frame(&forks, 0, 2);
+    let as_two = oracle::file_branch_frame(HashAlg::Sha256, &forks, 0, 2);
     let branch = FileBranch::decode(&as_two[1..]).unwrap();
     assert!(branch.check(&four_file, None).is_err());
-    assert_ne!(oracle::file_hash(&forks).0, four_hash);
+    assert_ne!(oracle::file_hash(HashAlg::Sha256, &forks).0, four_hash);
     // And a leaf passed off as a fork: the top of a file of one chunk is
     // never the top of a file of two.
     let one = &items[..1];
     assert_ne!(
-        oracle::file_leaves(one).top().0,
-        oracle::file_leaves(&items[..2]).top().0
+        oracle::file_leaves(HashAlg::Sha256, one).top().0,
+        oracle::file_leaves(HashAlg::Sha256, &items[..2]).top().0
     );
 }
 
@@ -1037,7 +1068,7 @@ fn a_tree_that_is_too_deep_is_refused_however_it_arrives() {
     let totals = verify(&source, &deepest_allowed).unwrap().record.totals();
 
     // One folder more, and a record for it written without the builder.
-    let over = FolderList::new(vec![entry("d", inner)]).unwrap();
+    let over = FolderList::new(HashAlg::Sha256, vec![entry("d", inner)]).unwrap();
     source
         .put(Stored::FolderList, over.hash(), &over.encode())
         .unwrap();
@@ -1157,8 +1188,10 @@ fn malformed_input_is_an_error_and_never_a_crash() {
         let _ = Frame::decode(frame);
         let _ = Request::decode(frame);
         let _ = Record::decode(frame);
-        let _ = FileList::decode(frame);
-        let _ = FolderList::decode(frame);
+        let _ = FileList::decode(HashAlg::Sha256, frame);
+        let _ = FileList::decode(HashAlg::Sha3_512, frame);
+        let _ = FolderList::decode(HashAlg::Sha256, frame);
+        let _ = FolderList::decode(HashAlg::Sha3_512, frame);
         let _ = FileBranch::decode(frame).map(|branch| branch.check(&model, None));
         let _ = FolderBranch::decode(frame).map(|branch| {
             let _ = branch.check(&weights);
@@ -1180,4 +1213,81 @@ fn malformed_input_is_an_error_and_never_a_crash() {
         kept(&source, Stored::Record, root.as_hash()),
         verify(&source, &root).unwrap(),
     );
+}
+
+#[test]
+fn cross_algorithm_forgeries_are_refused() {
+    let (_temp_a, store_a, root_256) = sample_tree_with_hash("forge-xalg-256", HashAlg::Sha256);
+    let (_temp_b, store_b, root_512) = sample_tree_with_hash("forge-xalg-512", HashAlg::Sha3_512);
+    let rec_256 = kept(&store_a, Stored::Record, root_256.as_hash());
+    let rec_512 = kept(&store_b, Stored::Record, root_512.as_hash());
+
+    // A SHA-256 record hashed with SHA3-512 produces a syntactically valid
+    // bafkriq... root, yet the record's own algorithm byte disagrees with the
+    // root's CID multihash code. Every entry point must refuse it.
+    let mismatched_512 = Root::of_record(HashAlg::Sha3_512, &rec_256);
+    let mismatched_256 = Root::of_record(HashAlg::Sha256, &rec_512);
+    for (fake_root, fake_record) in [(mismatched_512, &rec_256), (mismatched_256, &rec_512)] {
+        let dest = MemoryStore::new();
+        assert!(Intake::new(&dest, fake_root)
+            .unwrap()
+            .accept(fake_record)
+            .is_err());
+        assert_eq!(contents(&dest), Vec::new());
+
+        let mut peer = ScriptedPeer {
+            script: |_| vec![fake_record.clone()],
+        };
+        assert!(fetch(&dest, &fake_root, &mut peer).is_err());
+        assert!(Remote::open(&mut peer, &fake_root).is_err());
+        assert_eq!(contents(&dest), Vec::new());
+
+        let poisoned = MemoryStore::new();
+        poisoned
+            .put(Stored::Record, fake_root.as_hash(), fake_record)
+            .unwrap();
+        assert!(verify(&poisoned, &fake_root).is_err());
+    }
+
+    // A branch of one algorithm offered against a target of the other is refused.
+    let model_256 = target_at(&store_a, &root_256, "weights/model.bin");
+    let model_512 = target_at(&store_b, &root_512, "weights/model.bin");
+    let branch_256 = file_of(&store_a, &model_256).unwrap().open(0, 1).unwrap();
+    let branch_512 = file_of(&store_b, &model_512).unwrap().open(0, 1).unwrap();
+    assert!(branch_256.check(&model_512, None).is_err());
+    assert!(branch_512.check(&model_256, None).is_err());
+
+    let weights_256 = target_at(&store_a, &root_256, "weights");
+    let weights_512 = target_at(&store_b, &root_512, "weights");
+    let fbranch_256 = folder_of(&store_a, &weights_256)
+        .unwrap()
+        .open_name("model.bin")
+        .unwrap();
+    let fbranch_512 = folder_of(&store_b, &weights_512)
+        .unwrap()
+        .open_name("model.bin")
+        .unwrap();
+    assert!(fbranch_256.check(&weights_512).is_err());
+    assert!(fbranch_256.check_name(&weights_512, "model.bin").is_err());
+    assert!(fbranch_512.check(&weights_256).is_err());
+    assert!(fbranch_512.check_name(&weights_256, "model.bin").is_err());
+
+    // Unknown algorithm codes are refused in records, branches, and requests.
+    for bad_alg in [0x00_u8, 0x13, 0x1e, 0xff] {
+        let mut r = rec_256.clone();
+        r[1] = bad_alg;
+        assert!(Record::decode(&r).is_err());
+
+        let mut fb = branch_256.encode();
+        fb[0] = bad_alg;
+        assert!(FileBranch::decode(&fb).is_err());
+
+        let mut db = fbranch_256.encode();
+        db[0] = bad_alg;
+        assert!(FolderBranch::decode(&db).is_err());
+
+        let mut req = Request::Record(root_256).encode();
+        req[1] = bad_alg;
+        assert!(Request::decode(&req).is_err());
+    }
 }

@@ -6,8 +6,8 @@ mod support;
 
 use scionic_merkletree::{
     chunk_frame, fetch, file_list_frame, folder_list_frame, lookup, read_frame, record_of,
-    ChunkRef, Entry, Error, ExtraData, FileList, FolderList, Intake, MemoryStore, Record, Remote,
-    Request, Root, Store, Stored, Target, Totals, MAX_RECORD_BYTES,
+    ChunkRef, Entry, Error, ExtraData, FileList, FolderList, HashAlg, Intake, MemoryStore, Record,
+    Remote, Request, Root, Store, Stored, Target, Totals, MAX_RECORD_BYTES,
 };
 use support::{bytes, contents, sample_tree, small_chunks, TestPeer};
 
@@ -99,8 +99,8 @@ fn an_answer_that_is_too_long_is_refused_by_its_length() {
     remote.have(&model).unwrap();
     let limits = &peer.wire.limits;
     // 300 bytes lie in 20 chunks of 16 bytes at the most, the two at the
-    // ends counted: 23 bytes, 20 items, and 80 nodes of 40 bytes.
-    assert_eq!(limits[1], 23 + 20 * 36 + 80 * 40);
+    // ends counted: 24 bytes (1 frame tag + 1 alg + 22 fixed), 20 items, and 80 nodes of 40 bytes.
+    assert_eq!(limits[1], 24 + 20 * 36 + 80 * 40);
     assert_eq!(limits[2], 17);
     // 63 chunks are 63 bits: 8 bytes, after the frame's first byte and
     // the count.
@@ -148,11 +148,14 @@ fn entry(name: &str, target: Target) -> Entry {
 /// and has the hash its parent gives it.
 fn tree_with_a_chunk_of_two_lengths() -> (Record, FolderList, FileList, FileList, Vec<u8>) {
     let whole = bytes("whole", 16);
-    let item = ChunkRef::of(&whole).unwrap();
-    let right = FileList::new(vec![item]).unwrap();
-    let wrong = FileList::new(vec![ChunkRef { length: 15, ..item }]).unwrap();
-    let folder =
-        FolderList::new(vec![entry("a", right.target()), entry("b", wrong.target())]).unwrap();
+    let item = ChunkRef::of(HashAlg::Sha256, &whole).unwrap();
+    let right = FileList::new(HashAlg::Sha256, vec![item]).unwrap();
+    let wrong = FileList::new(HashAlg::Sha256, vec![ChunkRef { length: 15, ..item }]).unwrap();
+    let folder = FolderList::new(
+        HashAlg::Sha256,
+        vec![entry("a", right.target()), entry("b", wrong.target())],
+    )
+    .unwrap();
     let record = Record::new(
         folder.target(),
         Totals {
@@ -207,7 +210,10 @@ fn an_intake_that_refused_a_part_of_its_tree_is_done() {
     assert!(intake.requests(10).is_empty());
     assert!(matches!(intake.finish(), Err(Error::IntakeFailed)));
     assert!(!dest
-        .has(Stored::Chunk, &ChunkRef::of(&whole).unwrap().hash)
+        .has(
+            Stored::Chunk,
+            &ChunkRef::of(HashAlg::Sha256, &whole).unwrap().hash
+        )
         .unwrap());
 
     // A new intake goes on from what the store holds, and finds the same.
