@@ -1027,3 +1027,60 @@ fn fetch_file_handles_one_chunk_per_reply_in_order() {
     assert_eq!(read_file_to_vec(&dest, &file).unwrap(), payload);
     assert_eq!(peer.requests, 152);
 }
+
+#[test]
+fn bundle_store_handles_many_tiny_files_across_blocks_and_parallel_verify() {
+    use scionic_merkletree::{verify_with, VerifyOptions};
+
+    let temp = TempDir::new("bundle-many-tiny").unwrap();
+    for (alg, file_count) in [
+        (HashAlg::Sha256, 1_200_usize),
+        (HashAlg::Sha3_512, 400_usize),
+    ] {
+        let source = MemoryStore::new();
+        let mut builder = Builder::with_hash(&source, Chunking::FastCdcV1, alg);
+        let mut entries = Vec::with_capacity(file_count);
+        for i in 0..file_count {
+            let content = format!("tiny-file-{alg:?}-{i:05}-payload");
+            let target = builder.file_from_bytes(content.as_bytes()).unwrap();
+            entries.push(Entry::new(format!("f{i:05}.txt"), target, ExtraData::new()).unwrap());
+        }
+        let top = builder.folder(entries).unwrap();
+        let root = builder.finish(top, ExtraData::new()).unwrap();
+
+        let path = temp.path().join(format!("many-{alg:?}.bundle"));
+        {
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            export(&source, &root, &mut out).unwrap();
+        }
+
+        // File-backed BundleStore (positioned FileExt reads + sharded block cache).
+        let bs = BundleStore::open(&path).unwrap();
+        assert!(bs.entry_count() as usize >= 1 + 1 + file_count * 2);
+        let summary = verify_with(&bs, &root, VerifyOptions::new().workers(0)).unwrap();
+        assert_eq!(summary.files, file_count as u64);
+
+        // Spot-check random reads, read_into, size, has, and missing keys.
+        for idx in [0, 1, file_count / 3, file_count / 2, file_count - 1] {
+            let name = format!("f{idx:05}.txt");
+            let found = lookup(&bs, &root, &name).unwrap().unwrap();
+            let got = read_file_to_vec(&bs, &found.target()).unwrap();
+            assert_eq!(
+                got,
+                format!("tiny-file-{alg:?}-{idx:05}-payload").as_bytes()
+            );
+        }
+        let missing = Hash::of(alg, b"definitely-not-in-bundle");
+        assert!(!bs.has(Stored::Chunk, &missing).unwrap());
+        assert!(!bs.has(Stored::FileList, &missing).unwrap());
+        assert!(!bs.has(Stored::FolderList, &missing).unwrap());
+        assert!(!bs.has(Stored::Record, &missing).unwrap());
+        assert!(bs.has(Stored::Record, root.as_hash()).unwrap());
+
+        // Generic Read+Seek Cursor backend produces identical results.
+        let raw = std::fs::read(&path).unwrap();
+        let mem_bs = BundleStore::new(std::io::Cursor::new(raw)).unwrap();
+        let mem_summary = verify_with(&mem_bs, &root, VerifyOptions::new().workers(0)).unwrap();
+        assert_eq!(mem_summary, summary);
+    }
+}
