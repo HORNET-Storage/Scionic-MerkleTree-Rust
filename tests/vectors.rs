@@ -12,9 +12,10 @@
 mod support;
 
 use scionic_merkletree::{
-    export, file_branch_frame, file_of, folder_branch_frame, folder_of, lookup, record_of, serve,
-    Builder, ChunkRef, Chunking, Entry, ExtraData, FileBranch, FileList, FolderBranch, FolderList,
-    Frame, Hash, HashAlg, MemoryStore, Record, Request, Responder, Root, Target,
+    export, file_branch_frame, file_of, folder_branch_frame, folder_of, import_with, lookup,
+    record_of, serve, Builder, ChunkRef, Chunking, Entry, ExtraData, FileBranch, FileList,
+    FolderBranch, FolderList, Frame, Hash, HashAlg, IntakeOptions, MemoryStore, Record, Request,
+    Responder, Root, Target, BUNDLE_TRAILER_BYTES,
 };
 use std::path::{Path, PathBuf};
 use support::bytes;
@@ -311,7 +312,7 @@ fn bech32_polymod_step(chk: u32, value: u8) -> u32 {
     chk
 }
 
-fn bech32_encode_groups(hrp: &str, groups: &[u8]) -> String {
+fn bech32_encode_groups_const(hrp: &str, groups: &[u8], constant: u32) -> String {
     const ALPHABET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     let mut chk = 1_u32;
     for b in hrp.bytes() {
@@ -331,11 +332,15 @@ fn bech32_encode_groups(hrp: &str, groups: &[u8]) -> String {
     for _ in 0..6 {
         chk = bech32_polymod_step(chk, 0);
     }
-    let polymod = chk ^ 1;
+    let polymod = chk ^ constant;
     for i in 0..6 {
         out.push(ALPHABET[((polymod >> (5 * (5 - i))) & 0x1f) as usize] as char);
     }
     out
+}
+
+fn bech32_encode_groups(hrp: &str, groups: &[u8]) -> String {
+    bech32_encode_groups_const(hrp, groups, 1)
 }
 
 fn to_five_bit_groups(bytes: &[u8]) -> Vec<u8> {
@@ -495,6 +500,17 @@ impl Refused {
             ("what", text(what)),
             ("text", text(spelled)),
         ]));
+    }
+
+    fn bundle(&mut self, what: &str, root: Root, chunking: &str, bytes: &[u8]) {
+        let options = if chunking.starts_with("fixed-") {
+            IntakeOptions::new().allow_fixed_chunking(true)
+        } else {
+            IntakeOptions::new()
+        };
+        let refused = import_with(&MemoryStore::new(), &root, &mut &bytes[..], options).is_err();
+        let more = vec![("root", text(root.to_text())), ("chunking", text(chunking))];
+        self.add("bundle", what, bytes, more, refused);
     }
 }
 
@@ -991,7 +1007,7 @@ fn manifest() -> Json {
         &record_raw(sha256_code, 2, &top, right, &extra_raw(&[])),
     );
     for tag in [
-        "fastcdc-v2",
+        "no-such-chunker",
         "fixed-016",
         "fixed-0",
         "fixed-8388609",
@@ -1395,6 +1411,34 @@ fn manifest() -> Json {
         &[&named[..], &[0, 4], b"abc"].concat(),
     );
     refused.request("an empty name", &[&named[..], &[0, 0]].concat());
+    let mut zero_count = vec![0x35, model.hash.alg().code()];
+    zero_count.extend_from_slice(model.hash.as_bytes());
+    zero_count.extend_from_slice(&0_u64.to_be_bytes());
+    zero_count.extend_from_slice(&0_u32.to_be_bytes());
+    refused.request("a file-branch request with count 0", &zero_count);
+    let mut start_too_large = vec![0x37, model.hash.alg().code()];
+    start_too_large.extend_from_slice(model.hash.as_bytes());
+    start_too_large.extend_from_slice(&(1_u64 << 40).to_be_bytes());
+    start_too_large.extend_from_slice(&1_u32.to_be_bytes());
+    refused.request("a chunks request with start at 2^40", &start_too_large);
+    let mut zero_len = vec![0x36, model.hash.alg().code()];
+    zero_len.extend_from_slice(model.hash.as_bytes());
+    zero_len.extend_from_slice(&0_u64.to_be_bytes());
+    zero_len.extend_from_slice(&0_u64.to_be_bytes());
+    refused.request("a file-bytes request with length 0", &zero_len);
+    let mut overflow_range = vec![0x36, model.hash.alg().code()];
+    overflow_range.extend_from_slice(model.hash.as_bytes());
+    overflow_range.extend_from_slice(&u64::MAX.to_be_bytes());
+    overflow_range.extend_from_slice(&1_u64.to_be_bytes());
+    refused.request(
+        "a file-bytes request whose offset plus length overflows u64",
+        &overflow_range,
+    );
+    let mut over_max_req = vec![0x33, HashAlg::Sha3_512.code()];
+    over_max_req.extend_from_slice(&[0_u8; 64]);
+    over_max_req.extend_from_slice(&256_u16.to_be_bytes());
+    over_max_req.extend_from_slice(&[b'a'; 256]);
+    refused.request("a request longer than 323 bytes", &over_max_req);
 
     let have = answer(sample, &Request::Have(model.hash)).remove(0);
     let mut spare = have.clone();
@@ -1509,6 +1553,127 @@ fn manifest() -> Json {
     refused.root("a root with trailing newline", &format!("{spelled}\n"));
     refused.root("a root with a null byte", &format!("{spelled}\0"));
     refused.root("nothing", "");
+    let mixed = format!("Nsci{}", &spelled[4..]);
+    refused.root("mixed-case root", &mixed);
+    refused.root(
+        "sha2-256 root with bech32m checksum",
+        &bech32_encode_groups_const(
+            "nsci",
+            &to_five_bit_groups(&sample.root.to_bytes()),
+            0x2bc8_30a3,
+        ),
+    );
+    refused.root(
+        "sha3-512 root with bech32m checksum",
+        &bech32_encode_groups_const(
+            "nsci",
+            &to_five_bit_groups(&sample_sha3.root.to_bytes()),
+            0x2bc8_30a3,
+        ),
+    );
+    let mut extra_group = to_five_bit_groups(&sample.root.to_bytes());
+    extra_group.push(0);
+    refused.root(
+        "sha2-256 root with an extra zero 5-bit group and valid checksum",
+        &bech32_encode_groups("nsci", &extra_group),
+    );
+    refused.root(
+        "non-ASCII character in root",
+        &format!("{}é", &spelled[..spelled.len() - 1]),
+    );
+
+    // Refused indexed bundles (small empty-file + three-chunks trees keep manifest compact).
+    let tiny = &built[1]; // "one-chunk" (fixed-16, sha2-256)
+    let mut tiny_bundle = Vec::new();
+    export(&tiny.store, &tiny.root, &mut tiny_bundle).unwrap();
+    let tiny_trailer = tiny_bundle.len() - BUNDLE_TRAILER_BYTES;
+    let tiny_index = u64::from_be_bytes(
+        tiny_bundle[tiny_trailer + 12..tiny_trailer + 20]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let tiny_width = 1 + 32 + 8 + 4;
+    let mut bad_bundle_magic = tiny_bundle.clone();
+    bad_bundle_magic[7] = 0x01;
+    refused.bundle(
+        "wrong bundle version magic",
+        tiny.root,
+        "fixed-16",
+        &bad_bundle_magic,
+    );
+    let mut trailing_byte = tiny_bundle.clone();
+    trailing_byte.push(0);
+    refused.bundle(
+        "trailing byte after trailer",
+        tiny.root,
+        "fixed-16",
+        &trailing_byte,
+    );
+    let mut bad_trailer_magic = tiny_bundle.clone();
+    *bad_trailer_magic.last_mut().unwrap() ^= 1;
+    refused.bundle(
+        "wrong bundle trailer magic",
+        tiny.root,
+        "fixed-16",
+        &bad_trailer_magic,
+    );
+    let mut bad_trailer_reserved = tiny_bundle.clone();
+    bad_trailer_reserved[tiny_trailer + 1] = 1;
+    refused.bundle(
+        "non-zero reserved byte in bundle trailer",
+        tiny.root,
+        "fixed-16",
+        &bad_trailer_reserved,
+    );
+    let mut bad_record_len = tiny_bundle.clone();
+    let rec_len_pos = tiny_index + 1 + 32 + 8;
+    let rec_len = u32::from_be_bytes(
+        bad_record_len[rec_len_pos..rec_len_pos + 4]
+            .try_into()
+            .unwrap(),
+    );
+    bad_record_len[rec_len_pos..rec_len_pos + 4].copy_from_slice(&(rec_len + 1).to_be_bytes());
+    refused.bundle(
+        "index entry 0 claims wrong record length",
+        tiny.root,
+        "fixed-16",
+        &bad_record_len,
+    );
+    let mut unsorted_index = tiny_bundle.clone();
+    let e1 = tiny_index + tiny_width;
+    let e2 = tiny_index + 2 * tiny_width;
+    let copy1 = unsorted_index[e1..e2].to_vec();
+    let copy2 = unsorted_index[e2..e2 + tiny_width].to_vec();
+    unsorted_index[e1..e2].copy_from_slice(&copy2);
+    unsorted_index[e2..e2 + tiny_width].copy_from_slice(&copy1);
+    refused.bundle(
+        "unsorted bundle index entries",
+        tiny.root,
+        "fixed-16",
+        &unsorted_index,
+    );
+    let mut swapped_offsets = tiny_bundle.clone();
+    let m1 = tiny_index + tiny_width + 1 + 32;
+    let m2 = tiny_index + 2 * tiny_width + 1 + 32;
+    let meta1 = swapped_offsets[m1..m1 + 12].to_vec();
+    let meta2 = swapped_offsets[m2..m2 + 12].to_vec();
+    swapped_offsets[m1..m1 + 12].copy_from_slice(&meta2);
+    swapped_offsets[m2..m2 + 12].copy_from_slice(&meta1);
+    refused.bundle(
+        "bundle index rows with swapped frame offsets",
+        tiny.root,
+        "fixed-16",
+        &swapped_offsets,
+    );
+    let mut forged_digest = tiny_bundle.clone();
+    let d_pos = tiny_index + 2 * tiny_width + 1;
+    forged_digest[d_pos..d_pos + 32].fill(0xff);
+    refused.bundle(
+        "bundle index row naming a forged digest",
+        tiny.root,
+        "fixed-16",
+        &forged_digest,
+    );
 
     object(vec![
         ("format", text("scionic-vectors-2")),

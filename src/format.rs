@@ -280,6 +280,22 @@ impl ExtraData {
         Ok(self)
     }
 
+    /// Rejects any reserved `scionic.*` key. Used when assembling new records
+    /// and entries so decoded metadata carrying future `scionic.*` keys cannot
+    /// be silently written into newly built trees.
+    pub(crate) fn check_no_reserved(&self) -> Result<()> {
+        if self
+            .values
+            .keys()
+            .any(|name| name.starts_with(RESERVED_EXTRA_PREFIX))
+        {
+            return Err(invalid(
+                "extra data names starting with \"scionic.\" are reserved",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn get(&self, name: &str) -> Option<&[u8]> {
         self.values.get(name).map(Vec::as_slice)
     }
@@ -444,6 +460,7 @@ impl Entry {
     pub fn new(name: impl Into<String>, target: Target, extra: ExtraData) -> Result<Self> {
         let name = name.into();
         check_name(&name)?;
+        extra.check_no_reserved()?;
         Ok(Self {
             name,
             target,
@@ -622,8 +639,11 @@ pub enum Chunking {
     /// average, and 2 MiB at most. Only a file's last chunk may be smaller.
     ///
     /// Prefer [`Chunking::FastCdcV1`] unless smaller chunks are explicitly
-    /// needed for poor-bandwidth transport: trees built with this profile do
-    /// not share chunk hashes with trees built with `fastcdc-v1`.
+    /// needed for poor-bandwidth transport: trees built with this profile
+    /// usually cut multi-chunk files differently from `fastcdc-v1`, reducing
+    /// chunk deduplication across the network (single-chunk files up to 64 KiB
+    /// and identical tail chunks still share chunk hashes under the same hash
+    /// algorithm).
     FastCdc256kV1,
     /// Every chunk but a file's last holds exactly this many bytes. For tests.
     #[non_exhaustive]
@@ -1565,6 +1585,7 @@ impl Record {
         mut extra: ExtraData,
     ) -> Result<Self> {
         chunking.check()?;
+        extra.check_no_reserved()?;
         extra.remove(CHUNKING_KEY);
         extra.insert(CHUNKING_KEY, chunking.tag())?;
         check_totals(&top, &totals)?;
@@ -2268,8 +2289,8 @@ mod tests {
         }
         for tag in [
             "",
-            "fastcdc-v2",
-            "fastcdc-256k-v2",
+            "no-such-chunker",
+            "unknown-profile-v99",
             "FASTCDC-V1",
             "FASTCDC-256K-V1",
             "fastcdc-v1 ",
@@ -2655,6 +2676,15 @@ mod tests {
         let decoded = ExtraData::decode(&mut reader).unwrap();
         reader.finish().unwrap();
         assert_eq!(decoded.text("scionic.future"), Some("1"));
+
+        // Passing decoded `scionic.*` metadata into builders/constructors is refused.
+        let top = Target {
+            kind: Kind::Folder,
+            hash: Hash::of(HashAlg::Sha256, b"folder"),
+            size: 0,
+        };
+        assert!(Entry::new("child", top, decoded.clone()).is_err());
+        assert!(Record::new(top, Totals::default(), Chunking::FastCdcV1, decoded).is_err());
     }
 
     #[test]

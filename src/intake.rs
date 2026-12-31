@@ -22,14 +22,16 @@ use crate::format::{
     ChunkRef, Chunking, FileList, FolderList, Kind, Record, Target, Totals, MAX_CHUNK_BYTES,
     MAX_FOLDER_DEPTH,
 };
-use crate::hash::{Hash, HashAlg, Root};
+use crate::hash::{Hash, HashAlg, Root, MAX_DIGEST_BYTES};
 use crate::store::{lent, load_record, missing, Store, Stored};
 use crate::threads::{cores, on_threads};
 use crate::wire::{
     read_next_onto, Next, Request, FRAME_CHUNK, FRAME_FILE_LIST, FRAME_FOLDER_LIST, FRAME_RECORD,
 };
 use crate::{Error, Result};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -159,10 +161,93 @@ struct Mode {
     allow_fixed: bool,
 }
 
+/// Constant-memory keyed multiset accumulator verifying that a streamed
+/// `SCIONIC\x02` bundle's sorted index matches the exact `(tag, digest,
+/// frame_offset, frame_len)` of every unique first-occurrence frame seen on
+/// the stream.
+pub(crate) struct BundleStreamCheck {
+    key: [u8; 32],
+    acc: [u64; 4],
+    unique_frames: u64,
+    record_frame_len: Option<u32>,
+}
+
+impl BundleStreamCheck {
+    pub(crate) fn new() -> Self {
+        let mut key = [0_u8; 32];
+        for i in 0..4 {
+            let state = RandomState::new();
+            let mut hasher = state.build_hasher();
+            hasher.write_u64(0x5343_494f_4e49_4332_u64.wrapping_add(i as u64));
+            key[i * 8..(i + 1) * 8].copy_from_slice(&hasher.finish().to_le_bytes());
+        }
+        Self {
+            key,
+            acc: [0; 4],
+            unique_frames: 0,
+            record_frame_len: None,
+        }
+    }
+
+    fn row_words(&self, tag: u8, digest: &[u8], offset: u64, frame_len: u32) -> [u64; 4] {
+        let mut buf = [0_u8; 32 + 1 + MAX_DIGEST_BYTES + 8 + 4];
+        let dlen = digest.len();
+        buf[..32].copy_from_slice(&self.key);
+        buf[32] = tag;
+        buf[33..33 + dlen].copy_from_slice(digest);
+        buf[33 + dlen..41 + dlen].copy_from_slice(&offset.to_be_bytes());
+        buf[41 + dlen..45 + dlen].copy_from_slice(&frame_len.to_be_bytes());
+        let h = Hash::of(HashAlg::Sha256, &buf[..45 + dlen]);
+        let b = h.as_bytes();
+        [
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+        ]
+    }
+
+    fn add_frame(&mut self, tag: u8, digest: &[u8], offset: u64, frame_len: u32) {
+        let words = self.row_words(tag, digest, offset, frame_len);
+        let mut carry = false;
+        for (slot, word) in self.acc.iter_mut().zip(words) {
+            let (s1, c1) = slot.overflowing_add(word);
+            let (s2, c2) = s1.overflowing_add(u64::from(carry));
+            *slot = s2;
+            carry = c1 || c2;
+        }
+        self.unique_frames += 1;
+    }
+
+    pub(crate) fn sub_index(&mut self, tag: u8, digest: &[u8], offset: u64, frame_len: u32) {
+        let words = self.row_words(tag, digest, offset, frame_len);
+        let mut borrow = false;
+        for (slot, word) in self.acc.iter_mut().zip(words) {
+            let (d1, b1) = slot.overflowing_sub(word);
+            let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+            *slot = d2;
+            borrow = b1 || b2;
+        }
+    }
+
+    pub(crate) fn unique_frames(&self) -> u64 {
+        self.unique_frames
+    }
+
+    pub(crate) fn record_frame_len(&self) -> Option<u32> {
+        self.record_frame_len
+    }
+
+    pub(crate) fn is_balanced(&self) -> bool {
+        self.acc == [0; 4]
+    }
+}
+
 struct FolderSlot {
     size: u64,
     order: u64,
     held: bool,
+    streamed: bool,
     /// The folders directly inside this one.
     inside: Vec<Hash>,
 }
@@ -171,10 +256,12 @@ struct FileSlot {
     size: u64,
     order: u64,
     held: bool,
+    streamed: bool,
 }
 
 struct ChunkSlot {
     length: u32,
+    streamed: bool,
     /// Where the chunk was first listed, while it is not held: the file, by
     /// the order it was named in, and the chunk's number there. [`HELD`] in
     /// place of the file says that it is held.
@@ -237,6 +324,8 @@ pub struct Intake<'s> {
     chunker: Option<StreamChunker>,
     /// A step that changes what the intake knows failed half way.
     failed: bool,
+    /// Constant-memory index-to-frame check active during streaming bundle import.
+    bundle_check: Option<BundleStreamCheck>,
 }
 
 impl<'s> Intake<'s> {
@@ -276,7 +365,16 @@ impl<'s> Intake<'s> {
             to_rechunk: Vec::new(),
             chunker: None,
             failed: false,
+            bundle_check: None,
         }
+    }
+
+    pub(crate) fn enable_bundle_check(&mut self) {
+        self.bundle_check = Some(BundleStreamCheck::new());
+    }
+
+    pub(crate) fn take_bundle_check(&mut self) -> Option<BundleStreamCheck> {
+        self.bundle_check.take()
     }
 
     fn with_mode(store: &'s dyn Store, root: Root, mode: Mode) -> Result<Self> {
@@ -556,6 +654,7 @@ impl<'s> Intake<'s> {
                         size: target.size,
                         order,
                         held: false,
+                        streamed: false,
                         inside: Vec::new(),
                     },
                 )?;
@@ -567,6 +666,7 @@ impl<'s> Intake<'s> {
                         size: target.size,
                         order,
                         held: false,
+                        streamed: false,
                     },
                 )?;
                 self.file_by_order.insert(order, target.hash);
@@ -850,6 +950,7 @@ impl<'s> Intake<'s> {
         for (place, item) in (0_u32..).zip(items) {
             let slot = ChunkSlot {
                 length: item.length,
+                streamed: false,
                 order: at.0,
                 number: at.1 + u64::from(place),
             };
@@ -947,13 +1048,17 @@ impl<'s> Intake<'s> {
     /// other frame is an error: one that nothing names, one that is
     /// malformed, and one that does not have the size it was given.
     pub fn accept(&mut self, frame: &[u8]) -> Result<Accepted> {
-        self.accept_inner(frame, None)
+        self.accept_inner(frame, None, None)
+    }
+
+    pub(crate) fn accept_at(&mut self, frame: &[u8], offset: u64) -> Result<Accepted> {
+        self.accept_inner(frame, None, Some(offset))
     }
 
     /// Takes one frame, which has to be exactly `expected`: the answer to
     /// what was asked. Anything else is refused, and nothing of it is kept.
     pub fn accept_expected(&mut self, frame: &[u8], expected: Arrived) -> Result<Accepted> {
-        self.accept_inner(frame, Some(expected))
+        self.accept_inner(frame, Some(expected), None)
     }
 
     /// Takes chunk frames that come one after another, each as
@@ -962,7 +1067,11 @@ impl<'s> Intake<'s> {
     /// hashing and keeping them at once. The error is that of the first frame,
     /// in their order, that is refused or cannot be kept. A frame after it
     /// may have been kept, as it would have been had it come first.
-    fn accept_chunks(&mut self, frames: &[(&[u8], Option<Arrived>)], workers: usize) -> Result<()> {
+    fn accept_chunks(
+        &mut self,
+        frames: &[(&[u8], Option<Arrived>, u64)],
+        workers: usize,
+    ) -> Result<()> {
         if self.failed {
             return Err(Error::IntakeFailed);
         }
@@ -980,22 +1089,47 @@ impl<'s> Intake<'s> {
             let mut settled = Vec::new();
             loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&(frame, expected)) = frames.get(index) else {
+                let Some(&(frame, expected, offset)) = frames.get(index) else {
                     return settled;
                 };
-                settled.push((index, take_chunk(store, alg, &slots, frame, expected)));
+                settled.push((
+                    index,
+                    offset,
+                    frame.len() as u32,
+                    take_chunk(store, alg, &slots, frame, expected),
+                ));
             }
         };
         let workers = workers.clamp(1, frames.len());
-        let settled: Vec<_> = on_threads(workers, &work).into_iter().flatten().collect();
+        let mut settled: Vec<_> = on_threads(workers, &work).into_iter().flatten().collect();
         self.failed = false;
         let mut first: Option<(usize, Error)> = None;
-        for (index, taken) in settled {
+        let track_bundle = self.bundle_check.is_some();
+        if track_bundle {
+            settled.sort_unstable_by_key(|(index, _, _, _)| *index);
+        }
+        for (index, offset, frame_len, taken) in settled {
             match taken {
-                Ok((_, Some(at))) => {
-                    self.wanted_chunks.remove(&at);
+                Ok((hash, maybe_at)) => {
+                    if let Some(at) = maybe_at {
+                        self.wanted_chunks.remove(&at);
+                    }
+                    if track_bundle && first.is_none() {
+                        if let Some(slot) = self.chunks.get_mut(&hash) {
+                            if !slot.streamed {
+                                slot.streamed = true;
+                                if let Some(check) = &mut self.bundle_check {
+                                    check.add_frame(
+                                        FRAME_CHUNK,
+                                        hash.as_bytes(),
+                                        offset,
+                                        frame_len,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
-                Ok((_, None)) => {}
                 Err(error) => {
                     if first.as_ref().is_none_or(|(before, _)| index < *before) {
                         first = Some((index, error));
@@ -1014,7 +1148,12 @@ impl<'s> Intake<'s> {
         done
     }
 
-    fn accept_inner(&mut self, frame: &[u8], expected: Option<Arrived>) -> Result<Accepted> {
+    fn accept_inner(
+        &mut self,
+        frame: &[u8],
+        expected: Option<Arrived>,
+        frame_offset: Option<u64>,
+    ) -> Result<Accepted> {
         if self.failed {
             return Err(Error::IntakeFailed);
         }
@@ -1033,35 +1172,53 @@ impl<'s> Intake<'s> {
                 if Root::of_record(alg, frame) != self.root {
                     return Err(Error::HashMismatch { what: "a record" });
                 }
-                if self.record.is_some() {
-                    return Ok(Accepted { what, kept: false });
+                let kept = if self.record.is_some() {
+                    false
+                } else {
+                    let record = Record::decode(frame)?;
+                    if record.alg() != alg {
+                        return Err(invalid(
+                            "a record uses another hash algorithm than its root",
+                        ));
+                    }
+                    self.check_chunking_allowed(record.chunking())?;
+                    self.store.put(Stored::Record, self.root.as_hash(), frame)?;
+                    self.taking(|intake| intake.begin(record))?;
+                    true
+                };
+                if let (Some(offset), Some(check)) = (frame_offset, &mut self.bundle_check) {
+                    if check.record_frame_len.is_none() {
+                        let frame_len = frame.len() as u32;
+                        check.record_frame_len = Some(frame_len);
+                        check.add_frame(
+                            FRAME_RECORD,
+                            self.root.as_hash().as_bytes(),
+                            offset,
+                            frame_len,
+                        );
+                    }
                 }
-                let record = Record::decode(frame)?;
-                if record.alg() != alg {
-                    return Err(invalid(
-                        "a record uses another hash algorithm than its root",
-                    ));
-                }
-                self.check_chunking_allowed(record.chunking())?;
-                self.store.put(Stored::Record, self.root.as_hash(), frame)?;
-                self.taking(|intake| intake.begin(record))?;
-                Ok(Accepted { what, kept: true })
+                Ok(Accepted { what, kept })
             }
             FRAME_FOLDER_LIST => {
                 self.recorded()?;
                 let list = FolderList::decode(alg, body)?;
                 let what = Arrived::FolderList(*list.hash());
                 as_asked(what, "a folder's list")?;
-                match self.folders.get(list.hash()) {
-                    None => Err(Error::NotWanted {
-                        what: "a folder's list",
-                    }),
-                    Some(slot) if slot.held => Ok(Accepted { what, kept: false }),
-                    Some(slot) if slot.size != list.size() => Err(Error::SizeMismatch {
-                        what: "a folder",
-                        expected: slot.size,
-                        actual: list.size(),
-                    }),
+                let kept = match self.folders.get(list.hash()) {
+                    None => {
+                        return Err(Error::NotWanted {
+                            what: "a folder's list",
+                        })
+                    }
+                    Some(slot) if slot.held => false,
+                    Some(slot) if slot.size != list.size() => {
+                        return Err(Error::SizeMismatch {
+                            what: "a folder",
+                            expected: slot.size,
+                            actual: list.size(),
+                        })
+                    }
                     Some(_) => {
                         // The list is kept only once all it says has passed.
                         self.taking(|intake| {
@@ -1069,34 +1226,70 @@ impl<'s> Intake<'s> {
                             intake.store.put(Stored::FolderList, list.hash(), body)?;
                             intake.drain()
                         })?;
-                        Ok(Accepted { what, kept: true })
+                        true
+                    }
+                };
+                if let Some(offset) = frame_offset {
+                    if let Some(slot) = self.folders.get_mut(list.hash()) {
+                        if !slot.streamed {
+                            slot.streamed = true;
+                            if let Some(check) = &mut self.bundle_check {
+                                check.add_frame(
+                                    FRAME_FOLDER_LIST,
+                                    list.hash().as_bytes(),
+                                    offset,
+                                    frame.len() as u32,
+                                );
+                            }
+                        }
                     }
                 }
+                Ok(Accepted { what, kept })
             }
             FRAME_FILE_LIST => {
                 self.recorded()?;
                 let list = FileList::decode(alg, body)?;
                 let what = Arrived::FileList(*list.hash());
                 as_asked(what, "a file's list")?;
-                match self.files.get(list.hash()) {
-                    None => Err(Error::NotWanted {
-                        what: "a file's list",
-                    }),
-                    Some(slot) if slot.held => Ok(Accepted { what, kept: false }),
-                    Some(slot) if slot.size != list.size() => Err(Error::SizeMismatch {
-                        what: "a file",
-                        expected: slot.size,
-                        actual: list.size(),
-                    }),
+                let kept = match self.files.get(list.hash()) {
+                    None => {
+                        return Err(Error::NotWanted {
+                            what: "a file's list",
+                        })
+                    }
+                    Some(slot) if slot.held => false,
+                    Some(slot) if slot.size != list.size() => {
+                        return Err(Error::SizeMismatch {
+                            what: "a file",
+                            expected: slot.size,
+                            actual: list.size(),
+                        })
+                    }
                     Some(_) => {
                         // The list is kept only once all it says has passed.
                         self.taking(|intake| {
                             intake.admit_file(&list)?;
                             intake.store.put(Stored::FileList, list.hash(), body)
                         })?;
-                        Ok(Accepted { what, kept: true })
+                        true
+                    }
+                };
+                if let Some(offset) = frame_offset {
+                    if let Some(slot) = self.files.get_mut(list.hash()) {
+                        if !slot.streamed {
+                            slot.streamed = true;
+                            if let Some(check) = &mut self.bundle_check {
+                                check.add_frame(
+                                    FRAME_FILE_LIST,
+                                    list.hash().as_bytes(),
+                                    offset,
+                                    frame.len() as u32,
+                                );
+                            }
+                        }
                     }
                 }
+                Ok(Accepted { what, kept })
             }
             FRAME_CHUNK => {
                 self.recorded()?;
@@ -1115,6 +1308,21 @@ impl<'s> Intake<'s> {
                 let (hash, kept) = taken?;
                 if let Some(at) = kept {
                     self.wanted_chunks.remove(&at);
+                }
+                if let Some(offset) = frame_offset {
+                    if let Some(slot) = self.chunks.get_mut(&hash) {
+                        if !slot.streamed {
+                            slot.streamed = true;
+                            if let Some(check) = &mut self.bundle_check {
+                                check.add_frame(
+                                    FRAME_CHUNK,
+                                    hash.as_bytes(),
+                                    offset,
+                                    frame.len() as u32,
+                                );
+                            }
+                        }
+                    }
                 }
                 Ok(Accepted {
                     what: Arrived::Chunk(hash),
@@ -1432,6 +1640,7 @@ pub(crate) struct ChunkFrames {
     /// Where each frame that is held ends in `memory`.
     ends: Vec<usize>,
     expected: Vec<Option<Arrived>>,
+    offsets: Vec<u64>,
     cores: usize,
 }
 
@@ -1441,6 +1650,7 @@ impl ChunkFrames {
             memory: Vec::new(),
             ends: Vec::new(),
             expected: Vec::new(),
+            offsets: Vec::new(),
             cores: std::thread::available_parallelism().map_or(1, usize::from),
         }
     }
@@ -1492,8 +1702,13 @@ impl ChunkFrames {
     /// Holds the frame that was read last. It has to be `expected`, when
     /// that is given.
     pub(crate) fn hold(&mut self, expected: Option<Arrived>) {
+        self.hold_at(expected, 0);
+    }
+
+    pub(crate) fn hold_at(&mut self, expected: Option<Arrived>, offset: u64) {
         self.ends.push(self.memory.len());
         self.expected.push(expected);
+        self.offsets.push(offset);
     }
 
     /// Holds a copy of `frame`, which is lent for the call only.
@@ -1517,14 +1732,15 @@ impl ChunkFrames {
             return Ok(());
         }
         let mut start = 0;
-        let frames: Vec<(&[u8], Option<Arrived>)> = self
+        let frames: Vec<(&[u8], Option<Arrived>, u64)> = self
             .ends
             .iter()
             .zip(&self.expected)
-            .map(|(&end, &expected)| {
+            .zip(&self.offsets)
+            .map(|((&end, &expected), &offset)| {
                 let frame = &self.memory[start..end];
                 start = end;
-                (frame, expected)
+                (frame, expected, offset)
             })
             .collect();
         let workers = self.cores.min(self.held_bytes() / CHUNK_BYTES_BY_EACH + 1);
@@ -1532,6 +1748,7 @@ impl ChunkFrames {
         self.memory.clear();
         self.ends.clear();
         self.expected.clear();
+        self.offsets.clear();
         taken
     }
 
@@ -1603,9 +1820,9 @@ impl<'scope, 'env, 'a: 'scope, 's: 'scope> TakingIn<'scope, 'env, 'a, 's> {
         self.held.next_frame_len()
     }
 
-    /// Holds the frame that was read last, as [`ChunkFrames::hold`] does.
-    pub(crate) fn hold(&mut self, expected: Option<Arrived>) -> Result<()> {
-        self.held.hold(expected);
+    /// Holds the frame that was read last at `offset`, as [`ChunkFrames::hold_at`] does.
+    pub(crate) fn hold_at(&mut self, expected: Option<Arrived>, offset: u64) -> Result<()> {
+        self.held.hold_at(expected, offset);
         self.hand_over_when_full()
     }
 

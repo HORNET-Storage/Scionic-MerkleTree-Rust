@@ -5,8 +5,15 @@
 //! parent-first order (so [`crate::import`] can stream and verify it without
 //! seeking) and ends with a sorted fixed-width lookup index plus a 28-byte
 //! trailer. [`BundleStore`] reads that trailer in O(1) seeks and serves any
-//! record, list, or chunk straight out of the bundle in O(log N) seeks without
-//! unpacking or loading the index into memory.
+//! record, list, or chunk straight out of the bundle in O(log N) seeks per
+//! lookup without unpacking or loading the index into memory.
+//!
+//! Like any [`Store`], low-level [`Store::get`], [`Store::lend`], and
+//! [`Store::read_into`] calls check frame bounds, kind, and length without
+//! re-hashing every returned payload; higher-level readers ([`crate::verify`],
+//! [`crate::lookup`], [`crate::read_file`], [`crate::Responder`]) verify every
+//! hash against a trusted root or target. Callers invoking `Store::get`
+//! directly on an untrusted bundle must check the hash themselves.
 
 use crate::format::{Record, MAX_CHUNK_BYTES};
 use crate::hash::{Hash, HashAlg, Root, MAX_DIGEST_BYTES};

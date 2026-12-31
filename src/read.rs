@@ -74,6 +74,10 @@ pub fn read_file(store: &dyn Store, file: &Target, out: &mut dyn Write) -> Resul
 }
 
 /// A file's bytes, in memory.
+///
+/// Only call this on a file whose size you already trust or have bounded. For
+/// untrusted files, use [`read_file_to_vec_within`] so a large claimed file
+/// size is rejected before allocating.
 pub fn read_file_to_vec(store: &dyn Store, file: &Target) -> Result<Vec<u8>> {
     read_file_to_vec_within(store, file, u64::MAX)
 }

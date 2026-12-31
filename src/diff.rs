@@ -10,6 +10,8 @@ use crate::read::{folder_of, record_of};
 use crate::store::Store;
 use crate::{Error, Result};
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 /// One difference between an old tree and a new one.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,6 +45,14 @@ impl Change {
 /// The most changes that [`diff`] lists.
 pub const DEFAULT_MAX_CHANGES: usize = 1_000_000;
 
+/// Maximum approximate encoded bytes retained across returned changes (64 MiB)
+/// so a DAG repeating large-extra entries cannot exhaust memory within the
+/// change-count limit.
+const MAX_DIFF_BYTES: u64 = 64 << 20;
+
+/// Maximum approximate bytes retained in the memoized folder-pair diff cache.
+const MAX_PAIR_CACHE_BYTES: u64 = 64 << 20;
+
 fn too_many(most: usize, found: usize) -> Error {
     Error::LimitExceeded {
         what: "the changes between two trees",
@@ -51,19 +61,126 @@ fn too_many(most: usize, found: usize) -> Error {
     }
 }
 
+fn too_many_bytes(bytes: u64) -> Error {
+    Error::LimitExceeded {
+        what: "the bytes of changes between two trees",
+        limit: MAX_DIFF_BYTES,
+        requested: bytes,
+    }
+}
+
+/// Immediate local differences of one `(old_folder, new_folder)` pair, cached
+/// so a repeated pair in a shared DAG is loaded, hashed, and merged at most
+/// once.
+enum LocalChange {
+    Added(Entry),
+    Removed(Entry),
+    Changed(Entry, Entry),
+}
+
+impl LocalChange {
+    fn entry_bytes(&self) -> u64 {
+        match self {
+            Self::Added(e) | Self::Removed(e) => e.encoded_len() as u64,
+            Self::Changed(o, n) => (o.encoded_len() + n.encoded_len()) as u64,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Added(e) | Self::Removed(e) | Self::Changed(e, _) => e.name(),
+        }
+    }
+}
+
+struct PairDiff {
+    local: Vec<LocalChange>,
+    subfolders: Vec<(String, Target, Target)>,
+    approx_bytes: u64,
+}
+
+fn diff_folder_pair(
+    store: &dyn Store,
+    old_folder: &Target,
+    new_folder: &Target,
+) -> Result<PairDiff> {
+    let old_list = folder_of(store, old_folder)?;
+    let new_list = folder_of(store, new_folder)?;
+    let (olds, news) = (old_list.entries(), new_list.entries());
+    let (mut left, mut right) = (0, 0);
+    let mut local = Vec::new();
+    let mut subfolders = Vec::new();
+    let mut approx_bytes = 0_u64;
+    loop {
+        let order = match (olds.get(left), news.get(right)) {
+            (Some(old), Some(new)) => old.name().as_bytes().cmp(new.name().as_bytes()),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => break,
+        };
+        match order {
+            Ordering::Less => {
+                let entry = olds[left].clone();
+                approx_bytes = approx_bytes.saturating_add(entry.encoded_len() as u64);
+                local.push(LocalChange::Removed(entry));
+                left += 1;
+            }
+            Ordering::Greater => {
+                let entry = news[right].clone();
+                approx_bytes = approx_bytes.saturating_add(entry.encoded_len() as u64);
+                local.push(LocalChange::Added(entry));
+                right += 1;
+            }
+            Ordering::Equal => {
+                let (old, new) = (&olds[left], &news[right]);
+                if old.kind() != new.kind() {
+                    approx_bytes =
+                        approx_bytes.saturating_add((old.encoded_len() + new.encoded_len()) as u64);
+                    local.push(LocalChange::Removed(old.clone()));
+                    local.push(LocalChange::Added(new.clone()));
+                } else if old.kind() == Kind::File {
+                    if old != new {
+                        approx_bytes = approx_bytes
+                            .saturating_add((old.encoded_len() + new.encoded_len()) as u64);
+                        local.push(LocalChange::Changed(old.clone(), new.clone()));
+                    }
+                } else {
+                    if old.target() != new.target() {
+                        approx_bytes = approx_bytes.saturating_add(old.name().len() as u64 + 160);
+                        subfolders.push((old.name().to_owned(), old.target(), new.target()));
+                    }
+                    if old.extra() != new.extra() {
+                        approx_bytes = approx_bytes
+                            .saturating_add((old.encoded_len() + new.encoded_len()) as u64);
+                        local.push(LocalChange::Changed(old.clone(), new.clone()));
+                    }
+                }
+                left += 1;
+                right += 1;
+            }
+        }
+    }
+    Ok(PairDiff {
+        local,
+        subfolders,
+        approx_bytes,
+    })
+}
+
 /// The differences between two trees that a store holds, sorted by path.
 /// Both trees must have a folder on top, or be the same tree.
 ///
 /// A change is listed at every place it has. A tree keeps a folder once,
 /// however many places the folder has in it, so two small trees can differ
 /// at more places than any list holds. More than [`DEFAULT_MAX_CHANGES`]
-/// changes are an error, found as soon as there are that many.
+/// changes (or more than 64 MiB of change data) are an error, found as soon
+/// as the limit is crossed.
 pub fn diff(store: &dyn Store, old: &Root, new: &Root) -> Result<Vec<Change>> {
     diff_within(store, old, new, DEFAULT_MAX_CHANGES)
 }
 
 /// The differences between two trees, as [`diff`] gives them, where more
-/// than `most` changes are an error.
+/// than `most` changes (or more than 64 MiB of change data) are an error.
 pub fn diff_within(store: &dyn Store, old: &Root, new: &Root, most: usize) -> Result<Vec<Change>> {
     let changes = find_changes(store, old, new, most)?;
     if changes.len() > most {
@@ -72,9 +189,10 @@ pub fn diff_within(store: &dyn Store, old: &Root, new: &Root, most: usize) -> Re
     Ok(changes)
 }
 
-/// The differences, sorted by path. It stops soon after it has found more
-/// than `most`: every pair of folders it looks into holds a change, so the
-/// work is held by the same number.
+/// The differences, sorted by path. Stops as soon as more than `most`
+/// changes or more than [`MAX_DIFF_BYTES`] of change data are accumulated,
+/// and memoizes unique `(old_folder, new_folder)` pairs so repeated subtrees
+/// are decoded once.
 fn find_changes(store: &dyn Store, old: &Root, new: &Root, most: usize) -> Result<Vec<Change>> {
     if old.alg() != new.alg() {
         return Err(Error::InvalidData {
@@ -92,6 +210,9 @@ fn find_changes(store: &dyn Store, old: &Root, new: &Root, most: usize) -> Resul
         });
     }
     let mut changes = Vec::new();
+    let mut change_bytes = 0_u64;
+    let mut pair_cache: HashMap<(Target, Target), Rc<PairDiff>> = HashMap::new();
+    let mut pair_cache_bytes = 0_u64;
     let mut pending: Vec<(Target, Target, String, usize)> =
         vec![(old_top, new_top, String::new(), 1)];
     while let Some((old_folder, new_folder, prefix, depth)) = pending.pop() {
@@ -103,74 +224,52 @@ fn find_changes(store: &dyn Store, old: &Root, new: &Root, most: usize) -> Resul
                 limit: MAX_FOLDER_DEPTH,
             });
         }
-        let old_list = folder_of(store, &old_folder)?;
-        let new_list = folder_of(store, &new_folder)?;
-        let (olds, news) = (old_list.entries(), new_list.entries());
-        let (mut left, mut right) = (0, 0);
-        let at = |name: &str| format!("{prefix}{name}");
-        loop {
-            let order = match (olds.get(left), news.get(right)) {
-                (Some(old), Some(new)) => old.name().as_bytes().cmp(new.name().as_bytes()),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => break,
-            };
-            match order {
-                Ordering::Less => {
-                    changes.push(Change::Removed {
-                        path: at(olds[left].name()),
-                        entry: olds[left].clone(),
-                    });
-                    left += 1;
-                }
-                Ordering::Greater => {
-                    changes.push(Change::Added {
-                        path: at(news[right].name()),
-                        entry: news[right].clone(),
-                    });
-                    right += 1;
-                }
-                Ordering::Equal => {
-                    let (old, new) = (&olds[left], &news[right]);
-                    let path = at(old.name());
-                    if old.kind() != new.kind() {
-                        changes.push(Change::Removed {
-                            path: path.clone(),
-                            entry: old.clone(),
-                        });
-                        changes.push(Change::Added {
-                            path,
-                            entry: new.clone(),
-                        });
-                    } else if old.kind() == Kind::File {
-                        if old != new {
-                            changes.push(Change::Changed {
-                                path,
-                                old: old.clone(),
-                                new: new.clone(),
-                            });
-                        }
-                    } else {
-                        if old.hash() != new.hash() {
-                            pending.push((
-                                old.target(),
-                                new.target(),
-                                format!("{path}/"),
-                                depth + 1,
-                            ));
-                        }
-                        if old.extra() != new.extra() {
-                            changes.push(Change::Changed {
-                                path,
-                                old: old.clone(),
-                                new: new.clone(),
-                            });
-                        }
-                    }
-                    left += 1;
-                    right += 1;
-                }
+        let key = (old_folder, new_folder);
+        let pair = if let Some(cached) = pair_cache.get(&key) {
+            Rc::clone(cached)
+        } else {
+            let computed = Rc::new(diff_folder_pair(store, &old_folder, &new_folder)?);
+            let next_cache = pair_cache_bytes.saturating_add(computed.approx_bytes.max(128));
+            if next_cache <= MAX_PAIR_CACHE_BYTES {
+                pair_cache_bytes = next_cache;
+                pair_cache.insert(key, Rc::clone(&computed));
             }
+            computed
+        };
+        for item in &pair.local {
+            let path = format!("{prefix}{}", item.name());
+            change_bytes = change_bytes
+                .saturating_add(path.len() as u64)
+                .saturating_add(item.entry_bytes());
+            if change_bytes > MAX_DIFF_BYTES {
+                return Err(too_many_bytes(change_bytes));
+            }
+            match item {
+                LocalChange::Added(entry) => changes.push(Change::Added {
+                    path,
+                    entry: entry.clone(),
+                }),
+                LocalChange::Removed(entry) => changes.push(Change::Removed {
+                    path,
+                    entry: entry.clone(),
+                }),
+                LocalChange::Changed(old_entry, new_entry) => changes.push(Change::Changed {
+                    path,
+                    old: old_entry.clone(),
+                    new: new_entry.clone(),
+                }),
+            }
+            if changes.len() > most {
+                return Err(too_many(most, changes.len()));
+            }
+        }
+        for (name, old_child, new_child) in &pair.subfolders {
+            pending.push((
+                *old_child,
+                *new_child,
+                format!("{prefix}{name}/"),
+                depth + 1,
+            ));
         }
     }
     changes.sort_by(|left, right| left.path().cmp(right.path()));

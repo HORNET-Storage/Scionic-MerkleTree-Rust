@@ -866,3 +866,164 @@ fn fetch_file_syncs_single_files_verifies_chunks_and_skips_held() {
         Some(sound_bytes.as_slice())
     );
 }
+
+#[test]
+fn streaming_import_rejects_lying_bundle_index_and_export_flushes() {
+    use std::io::{self, BufWriter, Write};
+
+    for alg in [HashAlg::Sha256, HashAlg::Sha3_512] {
+        let source = MemoryStore::new();
+        let mut builder = Builder::with_hash(&source, Chunking::FastCdc256kV1, alg);
+        let a = builder.file_from_bytes(b"alpha").unwrap();
+        let b = builder.file_from_bytes(b"bravo").unwrap();
+        let top = builder
+            .folder(vec![
+                Entry::new("a.txt", a, ExtraData::new()).unwrap(),
+                Entry::new("b.txt", b, ExtraData::new()).unwrap(),
+            ])
+            .unwrap();
+        let root = builder.finish(top, ExtraData::new()).unwrap();
+
+        let mut raw = Vec::new();
+        export(&source, &root, &mut raw).unwrap();
+
+        // Valid bundle imports cleanly into both empty and pre-populated stores.
+        let empty_dest = MemoryStore::new();
+        import(&empty_dest, &root, &mut raw.as_slice()).unwrap();
+        import(&empty_dest, &root, &mut raw.as_slice()).unwrap();
+
+        let dlen = alg.digest_len();
+        let entry_width = 1 + dlen + 8 + 4;
+        let trailer_start = raw.len() - BUNDLE_TRAILER_BYTES;
+        let entry_count = u64::from_be_bytes(
+            raw[trailer_start + 4..trailer_start + 12]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let index_offset = u64::from_be_bytes(
+            raw[trailer_start + 12..trailer_start + 20]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert!(entry_count >= 5);
+
+        // 1. Entry 0 claims one extra byte of record length (within frames_end).
+        let mut bad_rec_len = raw.clone();
+        let len_pos = index_offset + 1 + dlen + 8;
+        let orig_len = u32::from_be_bytes(bad_rec_len[len_pos..len_pos + 4].try_into().unwrap());
+        bad_rec_len[len_pos..len_pos + 4].copy_from_slice(&(orig_len + 1).to_be_bytes());
+        assert!(import(&MemoryStore::new(), &root, &mut bad_rec_len.as_slice()).is_err());
+
+        // 2. Last two chunk rows swap offsets (stays strictly sorted by key!).
+        let mut swapped = raw.clone();
+        let r1 = index_offset + (entry_count - 2) * entry_width + 1 + dlen;
+        let r2 = index_offset + (entry_count - 1) * entry_width + 1 + dlen;
+        let meta1 = swapped[r1..r1 + 12].to_vec();
+        let meta2 = swapped[r2..r2 + 12].to_vec();
+        swapped[r1..r1 + 12].copy_from_slice(&meta2);
+        swapped[r2..r2 + 12].copy_from_slice(&meta1);
+        assert!(import(&MemoryStore::new(), &root, &mut swapped.as_slice()).is_err());
+        assert!(import(&empty_dest, &root, &mut swapped.as_slice()).is_err());
+
+        // 3. Last index row lies about its digest (replacing with 0xff..ff, still sorted).
+        let mut bad_digest = raw.clone();
+        let d_pos = index_offset + (entry_count - 1) * entry_width + 1;
+        bad_digest[d_pos..d_pos + dlen].fill(0xff);
+        assert!(import(&MemoryStore::new(), &root, &mut bad_digest.as_slice()).is_err());
+
+        // 4. Last index row shifts offset by +1 (still within frames_end).
+        let mut bad_offset = raw.clone();
+        let o_pos = index_offset + (entry_count - 1) * entry_width + 1 + dlen;
+        let orig_off = u64::from_be_bytes(bad_offset[o_pos..o_pos + 8].try_into().unwrap());
+        bad_offset[o_pos..o_pos + 8].copy_from_slice(&(orig_off - 1).to_be_bytes());
+        assert!(import(&MemoryStore::new(), &root, &mut bad_offset.as_slice()).is_err());
+    }
+
+    // Rust export must flush a BufWriter and propagate flush errors instead of returning Ok.
+    struct FailOnFlush {
+        written: usize,
+        limit: usize,
+    }
+    impl Write for FailOnFlush {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.written + buf.len() > self.limit {
+                return Err(io::Error::other("disk full"));
+            }
+            self.written += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+    let source = MemoryStore::new();
+    let mut builder = Builder::new(&source, Chunking::FastCdcV1);
+    let f = builder.file_from_bytes(b"flush check").unwrap();
+    let root = builder.finish(f, ExtraData::new()).unwrap();
+    let mut writer = BufWriter::with_capacity(
+        64 * 1024,
+        FailOnFlush {
+            written: 0,
+            limit: 64 * 1024,
+        },
+    );
+    assert!(export(&source, &root, &mut writer).is_err());
+}
+
+#[test]
+fn fetch_file_handles_one_chunk_per_reply_in_order() {
+    let source = MemoryStore::new();
+    let fixed = Chunking::fixed(16).unwrap();
+    let mut builder = Builder::new(&source, fixed);
+    let payload = bytes("slow-peer-file", 16 * 150 + 5);
+    let file = builder.file_from_bytes(&payload).unwrap();
+    let list = file_of(&source, &file).unwrap();
+    assert_eq!(list.count(), 151);
+
+    // Peer that answers at most 1 chunk per Chunks request to exercise retry ordering.
+    struct OneChunkPeer<'a> {
+        source: &'a MemoryStore,
+        list: &'a scionic_merkletree::FileList,
+        requests: usize,
+    }
+    impl scionic_merkletree::Peer for OneChunkPeer<'_> {
+        fn ask(
+            &mut self,
+            request: &[u8],
+            _limit: usize,
+            on_frame: &mut dyn FnMut(&[u8]) -> scionic_merkletree::Result<()>,
+        ) -> scionic_merkletree::Result<()> {
+            self.requests += 1;
+            match Request::decode(request)? {
+                Request::File(h) => {
+                    let bytes = self.source.get(Stored::FileList, &h)?.unwrap();
+                    on_frame(&scionic_merkletree::file_list_frame(&bytes))
+                }
+                Request::Chunks { start, .. } => {
+                    let item = &self.list.items()[start as usize];
+                    let bytes = self.source.get(Stored::Chunk, &item.hash)?.unwrap();
+                    on_frame(&scionic_merkletree::chunk_frame(&bytes))
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+
+    let dest = MemoryStore::new();
+    let mut peer = OneChunkPeer {
+        source: &source,
+        list: &list,
+        requests: 0,
+    };
+    let got = fetch_file_with(
+        &dest,
+        &file,
+        fixed,
+        &mut peer,
+        IntakeOptions::new().allow_fixed_chunking(true),
+    )
+    .unwrap();
+    assert_eq!(got.count(), 151);
+    assert_eq!(read_file_to_vec(&dest, &file).unwrap(), payload);
+    assert_eq!(peer.requests, 152);
+}

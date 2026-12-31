@@ -25,7 +25,9 @@ use crate::format::{
     Record, Target, MAX_CARRIED_NODES, MAX_FOLDER_DEPTH, MAX_NAME_BYTES,
 };
 use crate::hash::{Hash, HashAlg, Root, MAX_DIGEST_BYTES};
-use crate::intake::{Arrived, ChunkFrames, Intake, IntakeOptions, Summary, TakingIn};
+use crate::intake::{
+    Arrived, BundleStreamCheck, ChunkFrames, Intake, IntakeOptions, Summary, TakingIn,
+};
 use crate::read::{file_of, folder_of, record_of};
 use crate::store::{check_chunk, damaged, lent, load_file, ChunksAhead, Store, Stored};
 use crate::tree::MAX_LIST_ITEMS;
@@ -37,7 +39,7 @@ use crate::wire::{
     FRAME_REFUSED, MAX_REQUEST_BYTES,
 };
 use crate::{Error, Result};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::sync::{Arc, Mutex, TryLockError};
 
@@ -730,19 +732,35 @@ pub fn fetch_file_with(
 
     // 3. Fetch missing chunks in pipelined contiguous ranges, verifying every
     //    chunk against the verified FileList before storing it.
-    while !missing.is_empty() {
+    let mut head = 0_usize;
+    let mut retry: VecDeque<(u64, ChunkRef)> = VecDeque::new();
+    while !retry.is_empty() || head < missing.len() {
         let mut runs: Vec<(u64, Vec<ChunkRef>)> = Vec::new();
-        let mut cursor = 0_usize;
-        while cursor < missing.len() && runs.len() < REQUESTS_PER_ROUND {
-            let (start, first_item) = missing[cursor];
+        while runs.len() < REQUESTS_PER_ROUND {
+            let first = if let Some(pair) = retry.pop_front() {
+                pair
+            } else if head < missing.len() {
+                let pair = missing[head];
+                head += 1;
+                pair
+            } else {
+                break;
+            };
+            let (start, first_item) = first;
             let mut items = vec![first_item];
-            cursor += 1;
-            while cursor < missing.len()
-                && items.len() < FILE_CHUNKS_PER_REQUEST as usize
-                && missing[cursor].0 == start + items.len() as u64
-            {
-                items.push(missing[cursor].1);
-                cursor += 1;
+            while items.len() < FILE_CHUNKS_PER_REQUEST as usize {
+                let want = start + items.len() as u64;
+                if retry.front().is_some_and(|&(idx, _)| idx == want) {
+                    if let Some((_, item)) = retry.pop_front() {
+                        items.push(item);
+                    }
+                } else if retry.is_empty() && missing.get(head).is_some_and(|&(idx, _)| idx == want)
+                {
+                    items.push(missing[head].1);
+                    head += 1;
+                } else {
+                    break;
+                }
             }
             runs.push((start, items));
         }
@@ -796,7 +814,7 @@ pub fn fetch_file_with(
             return Err(peer_error("does not hold what the file needs"));
         }
 
-        let mut next_missing: Vec<(u64, ChunkRef)> = Vec::new();
+        let mut leftovers: Vec<(u64, ChunkRef)> = Vec::new();
         for ((start, items), (got, was_refused)) in
             runs.into_iter().zip(taken.into_iter().zip(refused))
         {
@@ -805,12 +823,15 @@ pub fn fetch_file_with(
                     return Err(peer_error("does not hold what the file needs"));
                 }
                 for (offset, item) in items.into_iter().enumerate().skip(got) {
-                    next_missing.push((start + offset as u64, item));
+                    leftovers.push((start + offset as u64, item));
                 }
             }
         }
-        next_missing.extend_from_slice(&missing[cursor..]);
-        missing = next_missing;
+        if !leftovers.is_empty() {
+            for item in leftovers.into_iter().rev() {
+                retry.push_front(item);
+            }
+        }
     }
 
     Ok(list)
@@ -1169,14 +1190,16 @@ impl ExportIndex {
     }
 }
 
-/// Writes a whole tree to `out` as one stream: the `SCIONIC\x02` header, the
-/// record, every list and chunk once (each after what names it), a zero-length
-/// end-of-frames sentinel, a sorted fixed-width lookup index, and a 28-byte
-/// `SCIONIDX` trailer.
+/// Writes a whole tree to `out` as one deterministic stream: the `SCIONIC\x02`
+/// header, the record, every list and chunk once (in preorder depth-first
+/// parent-first order), a zero-length end-of-frames sentinel, a sorted
+/// fixed-width lookup index, and a 28-byte `SCIONIDX` trailer, then flushes
+/// `out`.
 ///
 /// [`import`] streams and verifies the bundle sequentially without seeking;
 /// [`crate::BundleStore`] seeks directly into the sorted index for O(log N)
-/// random-access reads without unpacking.
+/// random-access reads per lookup without unpacking. Wrap a bare `File` in a
+/// [`std::io::BufWriter`] for best throughput on trees with many small files.
 pub fn export(store: &dyn Store, root: &Root, out: &mut dyn Write) -> Result<()> {
     let alg = root.alg();
     let record = record_of(store, root)?;
@@ -1295,14 +1318,18 @@ pub fn export(store: &dyn Store, root: &Root, out: &mut dyn Write) -> Result<()>
     trailer[4..12].copy_from_slice(&entry_count.to_be_bytes());
     trailer[12..20].copy_from_slice(&index_offset.to_be_bytes());
     trailer[20..28].copy_from_slice(&BUNDLE_INDEX_MAGIC);
-    out.write_all(&trailer).map_err(write_err)
+    out.write_all(&trailer).map_err(write_err)?;
+    out.flush().map_err(write_err)
 }
 
 /// Reads a bundle that [`export`] wrote, and takes the tree with this root
 /// from it into a store. Every frame goes through the same checks as a
 /// frame from a peer, and the index and trailer are verified in a single
-/// sequential pass without seeking. A frame for something the store holds
-/// already is passed over. A frame that nothing in the tree names is an error.
+/// sequential pass without seeking (including full constant-memory
+/// verification that every index row matches the streamed frames). A frame
+/// for something the store holds already is passed over. A frame that
+/// nothing in the tree names is an error. A refused import may leave valid
+/// objects verified before the failure in the store.
 pub fn import(store: &dyn Store, root: &Root, input: &mut dyn Read) -> Result<Summary> {
     import_with(store, root, input, IntakeOptions::new())
 }
@@ -1325,6 +1352,7 @@ pub fn import_with(
         return Err(invalid("a stream does not start as a bundle does"));
     }
     let mut intake = Intake::with_options(store, *root, options)?;
+    intake.enable_bundle_check();
     // Chunks that come one after another are held, and taken in together
     // by several threads while the next ones are read, once the record is
     // in. Each frame is read after the chunk frames that are held, and one
@@ -1346,6 +1374,7 @@ pub fn import_with(
             };
             match next {
                 Next::Frame => {
+                    let frame_offset = offset;
                     let frame_len = taking.next_frame_len() as u64;
                     offset = match offset.checked_add(4 + frame_len) {
                         Some(next_offset) => next_offset,
@@ -1357,14 +1386,14 @@ pub fn import_with(
                     };
                     frames_seen += 1;
                     if recorded && taking.next_is_chunk() {
-                        if let Err(error) = taking.hold(None) {
+                        if let Err(error) = taking.hold_at(None, frame_offset) {
                             break Err(error);
                         }
                     } else {
                         // What came before is taken in first.
                         taking.take_next(&mut frame);
                         let accepted = taking.intake().and_then(|intake| {
-                            intake.accept(&frame)?;
+                            intake.accept_at(&frame, frame_offset)?;
                             limit = intake.frame_limit();
                             recorded = intake.record().is_some();
                             Ok(())
@@ -1382,8 +1411,18 @@ pub fn import_with(
         // is the one given.
         taking.finish().and(read)
     })?;
+    let mut bundle_check = intake.take_bundle_check().ok_or(Error::Invariant {
+        detail: "bundle stream check missing after import",
+    })?;
     let summary = intake.finish()?;
-    verify_stream_bundle_footer(input, root, &summary, offset, frames_seen)?;
+    verify_stream_bundle_footer(
+        input,
+        root,
+        &summary,
+        offset,
+        frames_seen,
+        &mut bundle_check,
+    )?;
     Ok(summary)
 }
 
@@ -1401,13 +1440,15 @@ fn read_bundle_exact(input: &mut dyn Read, buf: &mut [u8]) -> Result<()> {
 }
 
 /// Validates the sorted bundle index and 28-byte trailer in O(1) memory on a
-/// streaming reader positioned immediately after the `0u32` sentinel.
+/// streaming reader positioned immediately after the `0u32` sentinel, proving
+/// that every index entry matches the streamed frames.
 fn verify_stream_bundle_footer(
     input: &mut dyn Read,
     root: &Root,
     summary: &Summary,
     frames_end: u64,
     frames_seen: u64,
+    bundle_check: &mut BundleStreamCheck,
 ) -> Result<()> {
     let alg = root.alg();
     let dlen = alg.digest_len();
@@ -1421,7 +1462,10 @@ fn verify_stream_bundle_footer(
     let mut count_bytes = [0_u8; 8];
     read_bundle_exact(input, &mut count_bytes)?;
     let entry_count = u64::from_be_bytes(count_bytes);
-    if entry_count != expected_entries || entry_count > frames_seen {
+    if entry_count != expected_entries
+        || entry_count > frames_seen
+        || bundle_check.unique_frames() != expected_entries
+    {
         return Err(invalid(
             "a bundle index entry count does not match the tree",
         ));
@@ -1441,6 +1485,7 @@ fn verify_stream_bundle_footer(
         if idx == 0 {
             if tag != FRAME_RECORD
                 || frame_offset != BUNDLE_MAGIC.len() as u64
+                || Some(frame_len) != bundle_check.record_frame_len()
                 || digest != root.as_hash().as_bytes()
             {
                 return Err(invalid(
@@ -1457,8 +1502,12 @@ fn verify_stream_bundle_footer(
                 ));
             }
         }
+        bundle_check.sub_index(tag, digest, frame_offset, frame_len);
         prev_tag = tag;
         prev_digest[..dlen].copy_from_slice(digest);
+    }
+    if !bundle_check.is_balanced() {
+        return Err(invalid("a bundle index does not match its frames"));
     }
 
     let mut trailer = [0_u8; BUNDLE_TRAILER_BYTES];

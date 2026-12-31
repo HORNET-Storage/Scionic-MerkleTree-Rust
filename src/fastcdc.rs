@@ -4,7 +4,7 @@
 //!   Use this by default so files deduplicate uniformly across the network.
 //! * **`fastcdc-256k-v1`** (backup for poor or constrained connections): 64 KiB
 //!   min, 256 KiB target, 2 MiB max. Shares the exact same frozen gear table as
-//!   `fastcdc-v1` with sizes and masks scaled down by 8x.
+//!   `fastcdc-v1` with `MIN` and `TARGET` 8x smaller and `MAX` 4x smaller.
 //!
 //! Chunking at a fixed size ([`Chunking::Fixed`]) is there for tests. A tree
 //! says in its record which profile it used, and every file in it is held to

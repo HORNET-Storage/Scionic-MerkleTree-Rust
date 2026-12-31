@@ -191,3 +191,137 @@ fn sha3_512_trees_diff_and_mixed_algorithms_are_refused() {
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].path(), "added.txt");
 }
+
+#[test]
+fn diff_rejects_mismatched_folder_size_without_exponential_blowup() {
+    use scionic_merkletree::{diff_within, Entry, FolderList, Record, Target, Totals};
+
+    let store = MemoryStore::new();
+    let mut builder = Builder::new(&store, small_chunks());
+    let file = builder.file_from_bytes(b"hello").unwrap();
+    let leaf = builder
+        .folder(vec![Entry::new("f", file, ExtraData::new()).unwrap()])
+        .unwrap();
+    let mut old_cur = leaf;
+    for _ in 0..24 {
+        old_cur = builder
+            .folder(vec![
+                Entry::new("a", old_cur, ExtraData::new()).unwrap(),
+                Entry::new("b", old_cur, ExtraData::new()).unwrap(),
+            ])
+            .unwrap();
+    }
+    let old_root = builder.finish(old_cur, ExtraData::new()).unwrap();
+
+    // Forge an unverified second tree whose inner folder claims size + 1 for the same hash.
+    let lying_leaf = Target {
+        kind: Kind::Folder,
+        hash: leaf.hash,
+        size: leaf.size + 1,
+    };
+    let mut new_cur = lying_leaf;
+    for _ in 0..24 {
+        let list = FolderList::new(
+            HashAlg::Sha256,
+            vec![
+                Entry::new("a", new_cur, ExtraData::new()).unwrap(),
+                Entry::new("b", new_cur, ExtraData::new()).unwrap(),
+            ],
+        )
+        .unwrap();
+        store
+            .put(Stored::FolderList, list.hash(), &list.encode())
+            .unwrap();
+        new_cur = list.target();
+    }
+    let forged_record = Record::new(new_cur, Totals::default(), small_chunks(), ExtraData::new())
+        .unwrap()
+        .encode();
+    let new_root = scionic_merkletree::Root::of_record(HashAlg::Sha256, &forged_record);
+    store
+        .put(Stored::Record, new_root.as_hash(), &forged_record)
+        .unwrap();
+
+    // Must reject on the mismatched size immediately instead of recursing 2^24 times.
+    assert!(matches!(
+        diff_within(&store, &old_root, &new_root, 10),
+        Err(Error::SizeMismatch { .. })
+    ));
+}
+
+#[test]
+fn diff_bounds_change_bytes_and_memoizes_repeated_folder_pairs() {
+    use scionic_merkletree::{diff_within, Entry};
+
+    let store = MemoryStore::new();
+    let mut builder = Builder::new(&store, small_chunks());
+    let f1 = builder.file_from_bytes(b"v1").unwrap();
+    let f2 = builder.file_from_bytes(b"v2").unwrap();
+    let mut big_extra = ExtraData::new();
+    for i in 0..30 {
+        big_extra
+            .insert(format!("k{i:02}"), vec![b'x'; 1000])
+            .unwrap();
+    }
+    // 1 changed entry with ~30 KB extra data (60 KB per Changed).
+    let old_leaf = builder
+        .folder(vec![Entry::new("item", f1, big_extra.clone()).unwrap()])
+        .unwrap();
+    let new_leaf = builder
+        .folder(vec![Entry::new("item", f2, big_extra).unwrap()])
+        .unwrap();
+    let mut old_cur = old_leaf;
+    let mut new_cur = new_leaf;
+    // 2^12 = 4,096 places -> 4,096 * 60 KB = ~240 MB > 64 MiB byte cap.
+    for _ in 0..12 {
+        old_cur = builder
+            .folder(vec![
+                Entry::new("a", old_cur, ExtraData::new()).unwrap(),
+                Entry::new("b", old_cur, ExtraData::new()).unwrap(),
+            ])
+            .unwrap();
+        new_cur = builder
+            .folder(vec![
+                Entry::new("a", new_cur, ExtraData::new()).unwrap(),
+                Entry::new("b", new_cur, ExtraData::new()).unwrap(),
+            ])
+            .unwrap();
+    }
+    let old_root = Builder::new(&store, small_chunks())
+        .finish(old_cur, ExtraData::new())
+        .unwrap();
+    let new_root = Builder::new(&store, small_chunks())
+        .finish(new_cur, ExtraData::new())
+        .unwrap();
+
+    // Small count limit succeeds cleanly with memoization.
+    let mut small_old = old_leaf;
+    let mut small_new = new_leaf;
+    for _ in 0..4 {
+        small_old = builder
+            .folder(vec![
+                Entry::new("a", small_old, ExtraData::new()).unwrap(),
+                Entry::new("b", small_old, ExtraData::new()).unwrap(),
+            ])
+            .unwrap();
+        small_new = builder
+            .folder(vec![
+                Entry::new("a", small_new, ExtraData::new()).unwrap(),
+                Entry::new("b", small_new, ExtraData::new()).unwrap(),
+            ])
+            .unwrap();
+    }
+    let s_old = Builder::new(&store, small_chunks())
+        .finish(small_old, ExtraData::new())
+        .unwrap();
+    let s_new = Builder::new(&store, small_chunks())
+        .finish(small_new, ExtraData::new())
+        .unwrap();
+    assert_eq!(diff_within(&store, &s_old, &s_new, 100).unwrap().len(), 16);
+
+    // Byte cap triggers before RAM can explode, even when count limit is 1_000_000.
+    assert!(matches!(
+        diff(&store, &old_root, &new_root),
+        Err(Error::LimitExceeded { .. })
+    ));
+}

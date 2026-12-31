@@ -328,8 +328,13 @@ impl Root {
     /// strings for a supported hash algorithm (`sha2-256` or `sha3-512`) are
     /// accepted.
     pub fn parse(text: &str) -> Result<Self> {
-        let invalid = || Error::InvalidRoot {
-            value: text.chars().take(128).collect(),
+        let invalid = || {
+            let value = if text.to_ascii_lowercase().contains("nsec1") {
+                "<redacted nsec>".to_owned()
+            } else {
+                text.chars().take(128).collect()
+            };
+            Error::InvalidRoot { value }
         };
         if text.len() != 66 && text.len() != 117 {
             return Err(invalid());
@@ -456,6 +461,13 @@ mod tests {
         assert!(Root::parse(&format!(" {sha2_text}")).is_err());
         assert!(Root::parse(&format!("{sha2_text}\n")).is_err());
         assert!(Root::parse(&format!("{sha2_text}\0")).is_err());
+
+        // Accidentally pasting a Nostr private key must never echo it into the error text.
+        let fake_nsec = "nsec1k4fjezmzu47jcg2rqdmzgexl6xvflmtgg3h394lntekatqe5puqssanuuq";
+        let err = Root::parse(fake_nsec).unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("k4fjezmzu"), "secret leaked in error: {msg}");
+        assert!(msg.contains("<redacted nsec>"), "unexpected error: {msg}");
     }
 
     #[test]
