@@ -11,7 +11,7 @@
 
 use crate::format::{ChunkRef, FileList, FolderList, Kind, Record, Target};
 use crate::hash::{Hash, Root};
-use crate::threads::on_threads;
+use crate::threads::{cores, on_threads};
 use crate::wire::FRAME_CHUNK;
 use crate::{Error, Result};
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, RwLock};
 /// The kinds of thing a store keeps.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Stored {
-    /// A chunk's bytes, under the SHA-256 of them.
+    /// A chunk's bytes, under its hash.
     Chunk,
     /// A file's whole list, under the file's hash.
     FileList,
@@ -199,7 +199,9 @@ pub(crate) fn load_record(store: &dyn Store, root: &Root) -> Result<Option<Recor
     }
     let record = Record::decode(&bytes)?;
     if record.alg() != root.alg() {
-        return Err(damaged("a stored record", root.as_hash()));
+        return Err(Error::InvalidData {
+            detail: "a record uses another hash algorithm than its root".to_owned(),
+        });
     }
     Ok(Some(record))
 }
@@ -424,6 +426,8 @@ fn read_slot(store: &dyn Store, item: &ChunkRef, ahead: Ahead, slot: &mut [u8]) 
 /// the lengths of the chunks of the batches before.
 pub(crate) struct ChunksAhead {
     memory: Vec<u8>,
+    /// How many threads may read at once. Zero is one for each core, until
+    /// it matters how many those are.
     threads: usize,
 }
 
@@ -435,10 +439,6 @@ impl ChunksAhead {
     /// Reads with up to `threads` threads at once; zero is one for each
     /// core.
     pub(crate) fn with_threads(threads: usize) -> Self {
-        let threads = match threads {
-            0 => std::thread::available_parallelism().map_or(1, usize::from),
-            threads => threads,
-        };
         Self {
             memory: Vec::new(),
             threads,
@@ -507,7 +507,15 @@ impl ChunksAhead {
             }
             let batch = &items[first..first + count];
             let worth = usize::try_from(bytes / AHEAD_BYTES_BY_EACH).unwrap_or(usize::MAX);
-            let workers = self.threads.min(worth.saturating_add(1)).min(count);
+            let mut workers = worth.saturating_add(1).min(count);
+            if workers > 1 {
+                // The system is asked for its cores once, and only by a batch
+                // that has work for several: on Linux that reads files.
+                if self.threads == 0 {
+                    self.threads = cores();
+                }
+                workers = workers.min(self.threads);
+            }
             let mut with_place = |index: usize, bytes: Option<&[u8]>| with(first + index, bytes);
             let ended = if workers <= 1 {
                 self.one_at_a_time(store, batch, ahead, &mut with_place)?

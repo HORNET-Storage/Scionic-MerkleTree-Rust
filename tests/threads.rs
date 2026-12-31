@@ -5,8 +5,10 @@ mod support;
 
 use scionic_merkletree::{
     build, export, fetch, import, read_file, read_range, record_of, refused_frame, verify_with,
-    Builder, ChunkRef, Chunking, Error, ExtraData, Hash, HashAlg, Intake, MemoryStore, Refusal,
-    Request, Responder, Result, Root, Store, Stored, VerifyOptions, BUNDLE_MAGIC, FRAME_CHUNK,
+    Builder, ChunkRef, Chunking, Error, ExtraData, FileList, FolderList, Hash, HashAlg, Intake,
+    MemoryStore, Record, Refusal, Request, Responder, Result, Root, Store, Stored, VerifyOptions,
+    BUNDLE_INDEX_MAGIC, BUNDLE_MAGIC, BUNDLE_TRAILER_BYTES, FRAME_CHUNK, FRAME_FILE_LIST,
+    FRAME_FOLDER_LIST, FRAME_RECORD,
 };
 use std::collections::HashSet;
 use std::io::{self, Read};
@@ -16,7 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 use support::{
-    bytes, contents, sample_folder, small_chunks, small_options, write, TempDir, TestPeer,
+    bytes, contents, fetch_fixed, fixed_verify_options, import_fixed, intake_fixed, sample_folder,
+    small_chunks, small_options, write, TempDir, TestPeer,
 };
 
 #[test]
@@ -67,7 +70,7 @@ fn a_folder_is_the_same_when_threads_outnumber_its_files() {
     for workers in [1, 2, 64] {
         let store = MemoryStore::new();
         let root = build(&store, &folder, &small_options().workers(workers)).unwrap();
-        verify_with(&store, &root, VerifyOptions::new().workers(workers)).unwrap();
+        verify_with(&store, &root, fixed_verify_options().workers(workers)).unwrap();
         roots.push(root);
         stores.push(contents(&store));
     }
@@ -217,25 +220,81 @@ fn long_tree(seed: &str) -> (MemoryStore, Root, Vec<Vec<u8>>) {
     (store, root, frames_of(&bundle))
 }
 
-/// The frames of a bundle.
+/// The frames of a bundle (stopping at the `0u32` end-of-frames sentinel).
 fn frames_of(bundle: &[u8]) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     let mut rest = &bundle[BUNDLE_MAGIC.len()..];
     while let Some((length, after)) = rest.split_first_chunk::<4>() {
-        let (frame, after) = after.split_at(u32::from_be_bytes(*length) as usize);
+        let len = u32::from_be_bytes(*length) as usize;
+        if len == 0 {
+            break;
+        }
+        let (frame, after) = after.split_at(len);
         frames.push(frame.to_vec());
         rest = after;
     }
     frames
 }
 
-/// A bundle that holds these frames.
-fn bundle_of(frames: &[Vec<u8>]) -> Vec<u8> {
+/// The `SCIONIC\x02` header and framed prefix for `frames`, without an index or
+/// trailer (matching what an `export` that aborts partway through writes).
+fn bundle_prefix(frames: &[Vec<u8>]) -> Vec<u8> {
     let mut bundle = BUNDLE_MAGIC.to_vec();
     for frame in frames {
         bundle.extend_from_slice(&(frame.len() as u32).to_be_bytes());
         bundle.extend_from_slice(frame);
     }
+    bundle
+}
+
+/// A valid indexed `SCIONIC\x02` bundle built from `frames`. Duplicate frames
+/// appear once in the sorted index (pointing to their first occurrence), and
+/// forged/unparseable frames still get a well-formed index entry so `import`
+/// reaches frame verification cleanly.
+fn bundle_of(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut bundle = BUNDLE_MAGIC.to_vec();
+    let alg = frames
+        .first()
+        .and_then(|f| Record::decode(f).ok())
+        .map_or(HashAlg::Sha256, |r| r.alg());
+    let mut seen: std::collections::BTreeMap<(u8, Vec<u8>), (u64, u32)> =
+        std::collections::BTreeMap::new();
+    for frame in frames {
+        let offset = bundle.len() as u64;
+        let len = frame.len() as u32;
+        bundle.extend_from_slice(&len.to_be_bytes());
+        bundle.extend_from_slice(frame);
+        let tag = frame[0];
+        let digest = match tag {
+            FRAME_RECORD => Hash::of(alg, frame).as_bytes().to_vec(),
+            FRAME_FILE_LIST => FileList::decode(alg, &frame[1..])
+                .map(|l| l.hash().as_bytes().to_vec())
+                .unwrap_or_else(|_| Hash::of(alg, &frame[1..]).as_bytes().to_vec()),
+            FRAME_FOLDER_LIST => FolderList::decode(alg, &frame[1..])
+                .map(|l| l.hash().as_bytes().to_vec())
+                .unwrap_or_else(|_| Hash::of(alg, &frame[1..]).as_bytes().to_vec()),
+            FRAME_CHUNK => Hash::of(alg, &frame[1..]).as_bytes().to_vec(),
+            _ => Hash::of(alg, frame).as_bytes().to_vec(),
+        };
+        seen.entry((tag, digest)).or_insert((offset, len));
+    }
+    let frames_end = bundle.len() as u64;
+    let entry_count = seen.len() as u64;
+    bundle.extend_from_slice(&0_u32.to_be_bytes());
+    bundle.extend_from_slice(&entry_count.to_be_bytes());
+    let index_offset = frames_end + 12;
+    for ((tag, digest), (offset, len)) in seen {
+        bundle.push(tag);
+        bundle.extend_from_slice(&digest);
+        bundle.extend_from_slice(&offset.to_be_bytes());
+        bundle.extend_from_slice(&len.to_be_bytes());
+    }
+    let mut trailer = [0_u8; BUNDLE_TRAILER_BYTES];
+    trailer[0] = alg.code();
+    trailer[4..12].copy_from_slice(&entry_count.to_be_bytes());
+    trailer[12..20].copy_from_slice(&index_offset.to_be_bytes());
+    trailer[20..28].copy_from_slice(&BUNDLE_INDEX_MAGIC);
+    bundle.extend_from_slice(&trailer);
     bundle
 }
 
@@ -474,10 +533,10 @@ fn what_a_store_holds_of_a_long_list_is_found_as_one_thread_finds_it() {
             store.inner.put(Stored::Chunk, &hash, chunk).unwrap();
         }
     }
-    let intake = Intake::new(&store, root).unwrap();
+    let intake = intake_fixed(&store, root).unwrap();
     assert_eq!(intake.outstanding(), lacking + 1);
     // What it wants is what it lacks: once that is fetched, the tree is whole.
-    fetch(&store, &root, &mut TestPeer::new(&source)).unwrap();
+    fetch_fixed(&store, &root, &mut TestPeer::new(&source)).unwrap();
     assert_eq!(contents(&store.inner), contents(&source));
 }
 
@@ -497,7 +556,7 @@ fn the_failure_told_of_a_long_list_is_that_of_its_first_chunk_that_fails() {
             ),
         ],
     };
-    let result = Intake::new(&store, root).map(|_| ());
+    let result = intake_fixed(&store, root).map(|_| ());
     assert!(
         matches!(
             result,
@@ -553,7 +612,7 @@ fn a_build_and_a_check_asked_for_one_thread_use_one_thread() {
     let mut builder = Builder::new(&store, Chunking::fixed(16).unwrap()).threads(1);
     let top = builder.file_from_bytes(&data).unwrap();
     let root = builder.finish(top, ExtraData::new()).unwrap();
-    verify_with(&store, &root, VerifyOptions::new().workers(1)).unwrap();
+    verify_with(&store, &root, fixed_verify_options().workers(1)).unwrap();
     let here = std::thread::current().id();
     assert_eq!(*store.threads.lock().unwrap(), HashSet::from([here]));
 }
@@ -579,7 +638,7 @@ fn a_bundle_ends_at_the_first_chunk_that_is_damaged_or_missing() {
     // in order: what comes out is the bundle up to the bad chunk.
     for bad in [places[0], places[2], places[places.len() - 1]] {
         let hash = Hash::of(HashAlg::Sha256, &frames[bad][1..]);
-        let before = bundle_of(&frames[..bad]);
+        let before = bundle_prefix(&frames[..bad]);
 
         let damaged = damaged_copy(&source, &hash);
         let mut out = Vec::new();
@@ -774,10 +833,10 @@ fn chunks_taken_in_while_more_come_are_taken_in_as_by_one() {
     let (source, root, frames) = many_chunks_tree();
     assert!(chunk_places(&frames).len() > 4 * 1024, "several batches");
     let imported = MemoryStore::new();
-    import(&imported, &root, &mut bundle_of(&frames).as_slice()).unwrap();
+    import_fixed(&imported, &root, &mut bundle_of(&frames).as_slice()).unwrap();
     assert!(contents(&imported) == contents(&source));
     let fetched = MemoryStore::new();
-    fetch(&fetched, &root, &mut TestPeer::new(&source)).unwrap();
+    fetch_fixed(&fetched, &root, &mut TestPeer::new(&source)).unwrap();
     assert!(contents(&fetched) == contents(&source));
 }
 
@@ -792,13 +851,13 @@ fn a_bad_chunk_taken_in_while_more_come_is_what_is_told() {
         let mut forged = frames.clone();
         damage(&mut forged[places[bad]]);
         let imported = MemoryStore::new();
-        let result = import(&imported, &root, &mut bundle_of(&forged).as_slice());
+        let result = import_fixed(&imported, &root, &mut bundle_of(&forged).as_slice());
         assert!(
             matches!(result, Err(Error::NotWanted { .. })),
             "chunk {bad}: {result:?}"
         );
         let fetched = MemoryStore::new();
-        let result = fetch(&fetched, &root, &mut bad_peer(&source, Some(hash), None));
+        let result = fetch_fixed(&fetched, &root, &mut bad_peer(&source, Some(hash), None));
         assert!(
             matches!(result, Err(Error::NotWanted { .. })),
             "chunk {bad}: {result:?}"
@@ -832,7 +891,7 @@ fn a_failure_after_a_bad_chunk_that_is_being_taken_in_is_not_what_is_told() {
         let bundle = bundle_of(frames);
         let mut reader = Stutter::new(&bundle, 1_000);
         reader.fails_at = fails_at;
-        let result = import(&MemoryStore::new(), &root, &mut reader);
+        let result = import_fixed(&MemoryStore::new(), &root, &mut reader);
         if damaged {
             assert!(matches!(result, Err(Error::NotWanted { .. })), "{result:?}");
         } else {
@@ -843,7 +902,7 @@ fn a_failure_after_a_bad_chunk_that_is_being_taken_in_is_not_what_is_told() {
     // chunks 1,472 to 1,535.
     for (bad, damaged) in [(Some(bad), true), (None, false)] {
         let mut peer = bad_peer(&source, bad, Some(1_472));
-        let result = fetch(&MemoryStore::new(), &root, &mut peer);
+        let result = fetch_fixed(&MemoryStore::new(), &root, &mut peer);
         if damaged {
             assert!(matches!(result, Err(Error::NotWanted { .. })), "{result:?}");
         } else {
@@ -860,11 +919,11 @@ fn a_store_that_falls_over_while_more_chunks_come_does_not_leave_a_fetch_waiting
     let (source, root, frames) = many_chunks_tree();
     let bundle = bundle_of(&frames);
     let fell = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        import(&Falling(MemoryStore::new()), &root, &mut bundle.as_slice())
+        import_fixed(&Falling(MemoryStore::new()), &root, &mut bundle.as_slice())
     }));
     assert!(fell.is_err());
     let fell = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        fetch(
+        fetch_fixed(
             &Falling(MemoryStore::new()),
             &root,
             &mut TestPeer::new(&source),
@@ -1059,7 +1118,7 @@ fn what_a_store_reads_into_memory_of_its_own_is_checked_as_what_it_lends() {
     let mut out = Vec::new();
     let result = export(&damaged, &root, &mut out);
     assert!(matches!(result, Err(Error::Corrupt { .. })), "{result:?}");
-    assert!(out == bundle_of(&frames[..places[2]]));
+    assert!(out == bundle_prefix(&frames[..places[2]]));
     let result = read_file(&damaged, &file, &mut Vec::new());
     assert!(matches!(result, Err(Error::Corrupt { .. })), "{result:?}");
     let result = fetch(&MemoryStore::new(), &root, &mut Responder::new(&damaged));
@@ -1089,7 +1148,7 @@ fn what_a_store_reads_into_memory_of_its_own_is_checked_as_what_it_lends() {
         let mut out = Vec::new();
         let result = export(store, &root, &mut out);
         assert!(matches!(result, Err(Error::Corrupt { .. })), "{result:?}");
-        assert!(out == bundle_of(&frames[..places[2]]));
+        assert!(out == bundle_prefix(&frames[..places[2]]));
         let mut out = Vec::new();
         let result = read_file(store, &file, &mut out);
         assert!(

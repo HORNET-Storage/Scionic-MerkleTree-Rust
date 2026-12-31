@@ -1,7 +1,7 @@
 //! Building a tree: from a folder or a file on disk, or part by part.
 
 use crate::disk::{Found, Held, Refused};
-use crate::fastcdc::{chunks_of, FASTCDC_MAX_SIZE};
+use crate::fastcdc::{chunks_of, chunks_of_256k, FASTCDC_256K_MAX_SIZE, FASTCDC_MAX_SIZE};
 use crate::format::{
     check_name, ChunkRef, Chunking, Entry, ExtraData, FileList, FolderList, Kind, Record, Target,
     MAX_FOLDER_DEPTH, TIMESTAMP_KEY,
@@ -416,6 +416,14 @@ fn window_room(chunking: Chunking, help: bool) -> usize {
     let room = if help { ROOM_WITH_HELP } else { ROOM_ALONE };
     match chunking {
         Chunking::FastCdcV1 => (room / 2).max(FASTCDC_MAX_SIZE),
+        Chunking::FastCdc256kV1 => {
+            let scale = if help {
+                4 * FASTCDC_256K_MAX_SIZE
+            } else {
+                FASTCDC_256K_MAX_SIZE
+            };
+            scale.max(FASTCDC_256K_MAX_SIZE)
+        }
         Chunking::Fixed(size) => {
             let size = size.get() as usize;
             let most = size.saturating_mul(FIXED_CHUNKS_IN_A_WINDOW);
@@ -438,6 +446,13 @@ fn settled<'d>(
             let wanted = (data.len() / LOOKED_THROUGH_BY_EACH).saturating_sub(1);
             let helping = helpers.take(wanted);
             let chunks = chunks_of(data, ended, helping + 1);
+            helpers.give(helping);
+            chunks
+        }
+        Chunking::FastCdc256kV1 => {
+            let wanted = (data.len() / LOOKED_THROUGH_BY_EACH).saturating_sub(1);
+            let helping = helpers.take(wanted);
+            let chunks = chunks_of_256k(data, ended, helping + 1);
             helpers.give(helping);
             chunks
         }

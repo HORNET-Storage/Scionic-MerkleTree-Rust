@@ -5,11 +5,14 @@
 mod support;
 
 use scionic_merkletree::{
-    chunk_frame, fetch, file_list_frame, folder_list_frame, lookup, read_frame, record_of,
-    ChunkRef, Entry, Error, ExtraData, FileList, FolderList, HashAlg, Intake, MemoryStore, Record,
-    Remote, Request, Root, Store, Stored, Target, Totals, MAX_RECORD_BYTES,
+    chunk_frame, file_list_frame, folder_list_frame, lookup, read_frame, record_of, ChunkRef,
+    Chunking, Entry, Error, ExtraData, FileList, FolderList, Hash, HashAlg, Kind, MemoryStore,
+    Peer, Record, Request, Result, Root, Store, Stored, Target, Totals, MAX_RECORD_BYTES,
 };
-use support::{bytes, contents, sample_tree, small_chunks, TestPeer};
+use support::{
+    bytes, contents, fetch_fixed, intake_fixed, open_remote_fixed, sample_tree,
+    sample_tree_with_hash, small_chunks, TestPeer,
+};
 
 fn target_at(store: &MemoryStore, root: &Root, path: &str) -> Target {
     lookup(store, root, path).unwrap().unwrap().target()
@@ -20,12 +23,12 @@ fn every_request_says_how_long_its_answer_may_be() {
     let (_temp, source, root) = sample_tree("limits-fetch");
     let dest = MemoryStore::new();
     let mut peer = TestPeer::new(&source);
-    fetch(&dest, &root, &mut peer).unwrap();
+    fetch_fixed(&dest, &root, &mut peer).unwrap();
     let list_bytes = record_of(&source, &root).unwrap().totals().list_bytes as usize;
     assert_eq!(peer.wire.requests.len(), peer.wire.limits.len());
     for (request, limit) in peer.wire.requests.iter().zip(&peer.wire.limits) {
         match Request::decode(request).unwrap() {
-            Request::Record(_) => assert_eq!(*limit, MAX_RECORD_BYTES),
+            Request::Record(asked) => assert_eq!(*limit, asked.alg().max_record_bytes()),
             // A folder's list: no longer than the record leaves room for.
             Request::Folder(_) => assert!(*limit <= list_bytes + 1),
             // A file's list: no longer than the file's size allows. These
@@ -57,7 +60,7 @@ fn an_answer_that_is_too_long_is_refused_by_its_length() {
                 }
                 frames
             });
-            fetch(&dest, &root, &mut peer)
+            fetch_fixed(&dest, &root, &mut peer)
         };
         assert!(
             matches!(result, Err(Error::LimitExceeded { .. })),
@@ -79,7 +82,7 @@ fn an_answer_that_is_too_long_is_refused_by_its_length() {
             frames
         });
         let mut out = Vec::new();
-        let result = Remote::open(&mut peer, &root).and_then(|mut remote| {
+        let result = open_remote_fixed(&mut peer, &root).and_then(|mut remote| {
             remote.entries(&weights, 0, 2)?;
             remote.entry(&weights, "model.bin")?;
             remote.read(&model, 100, 300, &mut out)?;
@@ -94,7 +97,7 @@ fn an_answer_that_is_too_long_is_refused_by_its_length() {
     // branch of the list that holds the stretch, and chunks no longer than the
     // branch says they are.
     let mut peer = TestPeer::new(&source);
-    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
     remote.read(&model, 100, 300, &mut Vec::new()).unwrap();
     remote.have(&model).unwrap();
     let limits = &peer.wire.limits;
@@ -175,7 +178,7 @@ fn an_intake_that_refused_a_part_of_its_tree_is_done() {
     let (record, folder, right, wrong, whole) = tree_with_a_chunk_of_two_lengths();
     let root = record.root();
     let dest = MemoryStore::new();
-    let mut intake = Intake::new(&dest, root).unwrap();
+    let mut intake = intake_fixed(&dest, root).unwrap();
     intake.accept(&record.encode()).unwrap();
 
     // A frame that is refused at the door leaves the intake as it was.
@@ -217,14 +220,14 @@ fn an_intake_that_refused_a_part_of_its_tree_is_done() {
         .unwrap());
 
     // A new intake goes on from what the store holds, and finds the same.
-    let mut again = Intake::new(&dest, root).unwrap();
+    let mut again = intake_fixed(&dest, root).unwrap();
     assert_eq!(again.outstanding(), 2, "one list and one chunk");
     assert!(again.accept(&file_list_frame(&wrong.encode())).is_err());
     assert!(matches!(again.finish(), Err(Error::IntakeFailed)));
 
     // And so does one that is given the lists the other way round.
     let fresh = MemoryStore::new();
-    let mut intake = Intake::new(&fresh, root).unwrap();
+    let mut intake = intake_fixed(&fresh, root).unwrap();
     intake.accept(&record.encode()).unwrap();
     intake.accept(&folder_list_frame(&folder.encode())).unwrap();
     intake.accept(&file_list_frame(&wrong.encode())).unwrap();
@@ -261,7 +264,7 @@ fn a_tree_never_takes_more_room_than_its_record_says() {
             .unwrap();
         let dest = MemoryStore::new();
         assert!(matches!(
-            fetch(&dest, &forged.root(), &mut TestPeer::new(&source)),
+            fetch_fixed(&dest, &forged.root(), &mut TestPeer::new(&source)),
             Err(Error::TotalsMismatch { .. })
         ));
         // The fetch stopped at the list that went over. That list is not
@@ -271,4 +274,74 @@ fn a_tree_never_takes_more_room_than_its_record_says() {
         assert!(dest.count(Stored::Chunk) as u64 <= totals.chunks);
         assert!(dest.bytes(Stored::Chunk) <= totals.chunk_bytes);
     }
+}
+
+#[test]
+fn most_chunks_and_remote_have_do_not_overflow_near_u64_max() {
+    // Regression for B-01: fixed-1 with file size near u64::MAX must clamp to
+    // MAX_LIST_ITEMS rather than overflowing u64 arithmetic.
+    let top = Target {
+        kind: Kind::File,
+        hash: Hash::of(HashAlg::Sha256, b"huge-fixed-1"),
+        size: u64::MAX - 2,
+    };
+    let record = Record::new(
+        top,
+        Totals {
+            chunks: 1,
+            chunk_bytes: 1,
+            list_bytes: 36,
+        },
+        Chunking::fixed(1).unwrap(),
+        ExtraData::new(),
+    )
+    .unwrap();
+    let root = record.root();
+    let encoded = record.encode();
+    struct LimitCapture {
+        encoded: Vec<u8>,
+        limits: Vec<(u8, usize)>,
+    }
+    impl Peer for LimitCapture {
+        fn ask(
+            &mut self,
+            request: &[u8],
+            limit: usize,
+            on_frame: &mut dyn FnMut(&[u8]) -> Result<()>,
+        ) -> Result<()> {
+            self.limits.push((request[0], limit));
+            if request[0] == 0x30 {
+                on_frame(&self.encoded)
+            } else {
+                on_frame(&[0x27, 1])
+            }
+        }
+    }
+    let mut peer = LimitCapture {
+        encoded,
+        limits: Vec::new(),
+    };
+    {
+        let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
+        // Both have() and read() must clamp cleanly instead of panicking on overflow.
+        assert!(remote.have(&top).is_err());
+        let mut out = Vec::new();
+        assert!(remote.read(&top, 0, u64::MAX - 2, &mut out).is_err());
+    }
+    assert_eq!(peer.limits.len(), 3);
+    // Have limit for MAX_LIST_ITEMS = 1 << 40: 9 + (1 << 40) / 8 (saturated to usize::MAX on 32-bit).
+    let expected_have = usize::try_from(9_u64 + ((1_u64 << 40) >> 3)).unwrap_or(usize::MAX);
+    assert_eq!(peer.limits[1], (0x39, expected_have));
+    assert_eq!(peer.limits[2].0, 0x36);
+}
+
+#[test]
+fn sha3_512_record_frame_limit_matches_algorithm() {
+    let (_temp, source, root) = sample_tree_with_hash("limits-sha3-record", HashAlg::Sha3_512);
+    let dest = MemoryStore::new();
+    let mut peer = TestPeer::new(&source);
+    fetch_fixed(&dest, &root, &mut peer).unwrap();
+    assert_eq!(peer.wire.limits[0], HashAlg::Sha3_512.max_record_bytes());
+    assert_eq!(HashAlg::Sha256.max_record_bytes(), MAX_RECORD_BYTES - 32);
+    assert_eq!(HashAlg::Sha3_512.max_record_bytes(), MAX_RECORD_BYTES);
 }

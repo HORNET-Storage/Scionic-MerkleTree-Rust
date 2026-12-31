@@ -22,7 +22,7 @@
 //! fork cannot be shown as a leaf.
 
 use crate::encoding::Hasher;
-use crate::hash::{Hash, HashAlg};
+use crate::hash::{Hash, HashAlg, MAX_DIGEST_BYTES};
 use crate::{Error, Result};
 
 /// The most items a list may hold. It bounds how deep any walk goes.
@@ -116,6 +116,26 @@ fn fork(
         .size
         .checked_add(right.size)
         .ok_or(Error::SizeOverflow { field: "list size" })?;
+    if kind == ListKind::File {
+        // A file's fork is short and always of one length, so it is written
+        // out whole and hashed at once, which takes less time than piece by
+        // piece.
+        let digest_len = alg.digest_len();
+        let mut bytes = [0_u8; 1 + 2 * (MAX_DIGEST_BYTES + 16)];
+        bytes[0] = FILE_FORK;
+        let mut at = 1;
+        for (node, items) in [(&left, left_items), (&right, right_items)] {
+            bytes[at..at + digest_len].copy_from_slice(node.hash.as_bytes());
+            at += digest_len;
+            bytes[at..at + 8].copy_from_slice(&node.size.to_be_bytes());
+            bytes[at + 8..at + 16].copy_from_slice(&items.to_be_bytes());
+            at += 16;
+        }
+        return Ok(Node {
+            hash: Hash::of(alg, &bytes[..at]),
+            size,
+        });
+    }
     let mut hasher = Hasher::new(alg);
     hasher.update(&[match kind {
         ListKind::File => FILE_FORK,
@@ -163,19 +183,70 @@ pub fn top_of(alg: HashAlg, kind: ListKind, leaves: &[Leaf<'_>]) -> Result<Node>
     top_unchecked(alg, kind, leaves)
 }
 
-fn top_unchecked(alg: HashAlg, kind: ListKind, leaves: &[Leaf<'_>]) -> Result<Node> {
+/// The leaves of a list, each worked out when it is asked for from what the
+/// list holds, so that they need not all be in memory at once.
+pub(crate) trait Leaves {
+    fn count(&self) -> usize;
+    /// The leaf at `index`. `room` is where its bytes are written before they
+    /// are hashed, kept from one leaf to the next.
+    fn node(&self, index: usize, room: &mut Vec<u8>) -> Node;
+    /// The name of the entry at `index`. A file's list has none.
+    fn name(&self, index: usize) -> &[u8];
+}
+
+impl Leaves for [Leaf<'_>] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn node(&self, index: usize, _: &mut Vec<u8>) -> Node {
+        self[index].node
+    }
+
+    fn name(&self, index: usize) -> &[u8] {
+        self[index].name
+    }
+}
+
+/// Refuses a list that is too long, and a folder's list that is not sorted by
+/// name or has a name twice. Every leaf must be of `alg`: the caller sees to it.
+fn check_leaves<L: Leaves + ?Sized>(kind: ListKind, leaves: &L) -> Result<()> {
+    let count = leaves.count();
+    if count as u64 > MAX_LIST_ITEMS {
+        return Err(invalid("a list holds more items than the format allows"));
+    }
+    if kind == ListKind::Folder && !(1..count).all(|at| leaves.name(at - 1) < leaves.name(at)) {
+        return Err(invalid(
+            "a folder's entries are not sorted by name, or a name is there twice",
+        ));
+    }
+    Ok(())
+}
+
+/// As [`top_of`], for leaves that are not kept. They must all be of `alg`.
+pub(crate) fn top_over<L: Leaves + ?Sized>(
+    alg: HashAlg,
+    kind: ListKind,
+    leaves: &L,
+) -> Result<Node> {
+    check_leaves(kind, leaves)?;
+    top_unchecked(alg, kind, leaves)
+}
+
+fn top_unchecked<L: Leaves + ?Sized>(alg: HashAlg, kind: ListKind, leaves: &L) -> Result<Node> {
     // Two whole trees of one width are joined as soon as they stand side by
     // side, so the stack holds one tree for each 1 bit of the count so far.
     // Each is kept with the place of its first item and its width.
     let mut stack: Vec<(Node, usize, usize)> = Vec::new();
-    for (index, leaf) in leaves.iter().enumerate() {
-        let mut right = (leaf.node, index, 1_usize);
+    let mut room = Vec::new();
+    for index in 0..leaves.count() {
+        let mut right = (leaves.node(index, &mut room), index, 1_usize);
         while let Some(&(left, left_first, left_width)) = stack.last() {
             if left_width != right.2 {
                 break;
             }
             stack.pop();
-            let name = leaves[right.1].name;
+            let name = leaves.name(right.1);
             right = (
                 fork(
                     alg,
@@ -197,7 +268,7 @@ fn top_unchecked(alg: HashAlg, kind: ListKind, leaves: &[Leaf<'_>]) -> Result<No
         return Ok(empty_list(alg));
     };
     while let Some((left, left_first, left_width)) = stack.pop() {
-        let name = leaves[top.1].name;
+        let name = leaves.name(top.1);
         top = (
             fork(
                 alg,
@@ -213,6 +284,207 @@ fn top_unchecked(alg: HashAlg, kind: ListKind, leaves: &[Leaf<'_>]) -> Result<No
         );
     }
     Ok(top.0)
+}
+
+/// Nodes of one algorithm, each in as many bytes as its digest and its size
+/// take. [`Node`] has room for the longest digest.
+#[derive(Clone, Debug)]
+enum Nodes {
+    Short(Vec<([u8; 32], u64)>),
+    Long(Vec<([u8; 64], u64)>),
+}
+
+impl Nodes {
+    fn with_capacity(alg: HashAlg, count: usize) -> Self {
+        match alg {
+            HashAlg::Sha256 => Self::Short(Vec::with_capacity(count)),
+            HashAlg::Sha3_512 => Self::Long(Vec::with_capacity(count)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Short(nodes) => nodes.len(),
+            Self::Long(nodes) => nodes.len(),
+        }
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        match self {
+            Self::Short(nodes) => (nodes.len() as u64).saturating_mul(40),
+            Self::Long(nodes) => (nodes.len() as u64).saturating_mul(72),
+        }
+    }
+
+    fn push(&mut self, node: &Node) -> Result<()> {
+        const OTHER: Error = Error::Invariant {
+            detail: "a node of another algorithm than its tree's",
+        };
+        let digest = node.hash.as_bytes();
+        match self {
+            Self::Short(nodes) if node.hash.alg() == HashAlg::Sha256 => {
+                nodes.push((digest.try_into().map_err(|_| OTHER)?, node.size));
+            }
+            Self::Long(nodes) if node.hash.alg() == HashAlg::Sha3_512 => {
+                nodes.push((digest.try_into().map_err(|_| OTHER)?, node.size));
+            }
+            _ => return Err(OTHER),
+        }
+        Ok(())
+    }
+
+    fn get(&self, index: usize) -> Node {
+        match self {
+            Self::Short(nodes) => Node {
+                hash: Hash::from_sha256(nodes[index].0),
+                size: nodes[index].1,
+            },
+            Self::Long(nodes) => Node {
+                hash: Hash::from_sha3_512(nodes[index].0),
+                size: nodes[index].1,
+            },
+        }
+    }
+}
+
+/// The nodes of a list's tree that stand over two items or more, for showing
+/// parts of the list. The leaves and the names are those of the list itself,
+/// which is kept beside this and is given again with each question. A branch
+/// carries at most two leaves, so working them out again costs two short
+/// hashes.
+#[derive(Clone, Debug)]
+pub(crate) struct Forks {
+    alg: HashAlg,
+    kind: ListKind,
+    /// `levels[j]` holds, in order, the nodes over `2^(j + 1)` items each.
+    levels: Vec<Nodes>,
+}
+
+impl Forks {
+    /// The leaves must all be of `alg`.
+    pub(crate) fn build<L: Leaves + ?Sized>(
+        alg: HashAlg,
+        kind: ListKind,
+        leaves: &L,
+    ) -> Result<Self> {
+        check_leaves(kind, leaves)?;
+        let mut room = Vec::new();
+        let mut levels: Vec<Nodes> = Vec::new();
+        let mut below_width = 1_usize;
+        loop {
+            let below_len = levels.last().map_or(leaves.count(), Nodes::len);
+            if below_len < 2 {
+                break;
+            }
+            let mut level = Nodes::with_capacity(alg, below_len / 2);
+            for pair in 0..below_len / 2 {
+                let (left, right) = match levels.last() {
+                    None => (
+                        leaves.node(pair * 2, &mut room),
+                        leaves.node(pair * 2 + 1, &mut room),
+                    ),
+                    Some(below) => (below.get(pair * 2), below.get(pair * 2 + 1)),
+                };
+                let name = leaves.name((pair * 2 + 1) * below_width);
+                let items = below_width as u64;
+                level.push(&fork(alg, kind, left, items, right, items, name)?)?;
+            }
+            levels.push(level);
+            below_width *= 2;
+        }
+        Ok(Self { alg, kind, levels })
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        self.levels.iter().fold(0_u64, |sum, level| {
+            sum.saturating_add(level.estimated_bytes())
+        })
+    }
+
+    /// The node on top of the list.
+    pub(crate) fn top<L: Leaves + ?Sized>(&self, leaves: &L) -> Result<Node> {
+        match leaves.count() {
+            0 => Ok(empty_list(self.alg)),
+            count => self.node(leaves, 0, count),
+        }
+    }
+
+    /// As [`ListTree::node`].
+    fn node<L: Leaves + ?Sized>(&self, leaves: &L, offset: usize, width: usize) -> Result<Node> {
+        if width == 1 {
+            return Ok(leaves.node(offset, &mut Vec::new()));
+        }
+        if width.is_power_of_two() {
+            debug_assert_eq!(offset % width, 0);
+            let level = width.trailing_zeros() as usize;
+            return Ok(self.levels[level - 1].get(offset >> level));
+        }
+        let left_width = split(width as u64) as usize;
+        let left = self.node(leaves, offset, left_width)?;
+        let right = self.node(leaves, offset + left_width, width - left_width)?;
+        fork(
+            self.alg,
+            self.kind,
+            left,
+            left_width as u64,
+            right,
+            (width - left_width) as u64,
+            leaves.name(offset + left_width),
+        )
+    }
+
+    /// As [`ListTree::open`].
+    pub(crate) fn open<L: Leaves + ?Sized>(
+        &self,
+        leaves: &L,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<Carried>> {
+        if start >= end || end > leaves.count() as u64 {
+            return Err(invalid("the items to open are outside the list"));
+        }
+        let mut carried = Vec::new();
+        let shown = (start as usize, end as usize);
+        self.collect(leaves, 0, leaves.count(), shown, &mut carried)?;
+        Ok(carried)
+    }
+
+    fn collect<L: Leaves + ?Sized>(
+        &self,
+        leaves: &L,
+        offset: usize,
+        width: usize,
+        (start, end): (usize, usize),
+        carried: &mut Vec<Carried>,
+    ) -> Result<()> {
+        let after = offset + width;
+        if after <= start || end <= offset {
+            // The node that begins the list is in no right half, and so has
+            // no name that a fork hashes.
+            let first_name = if offset == 0 {
+                Vec::new()
+            } else {
+                leaves.name(offset).to_vec()
+            };
+            carried.push(Carried {
+                node: self.node(leaves, offset, width)?,
+                first_name,
+            });
+            return Ok(());
+        }
+        if start <= offset && after <= end {
+            return Ok(());
+        }
+        let left_width = split(width as u64) as usize;
+        self.collect(leaves, offset, left_width, (start, end), carried)?;
+        self.collect(
+            leaves,
+            offset + left_width,
+            width - left_width,
+            (start, end),
+            carried,
+        )
+    }
 }
 
 /// A list's tree kept whole, for showing parts of it. It keeps its own copy of

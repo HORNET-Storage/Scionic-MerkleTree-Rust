@@ -47,8 +47,22 @@ const ASK_CHUNKS: u8 = 0x37;
 const ASK_CHUNK: u8 = 0x38;
 const ASK_HAVE: u8 = 0x39;
 
-/// What starts a bundle: a tree written out as one stream of frames.
+/// What starts a bundle: a tree written out as one stream of frames followed
+/// by a sorted fixed-width lookup index and trailer.
 pub const BUNDLE_MAGIC: [u8; 8] = *b"SCIONIC\x02";
+
+/// What ends a bundle trailer (the last 8 bytes of a valid bundle).
+pub const BUNDLE_INDEX_MAGIC: [u8; 8] = *b"SCIONIDX";
+
+/// Fixed size of the bundle footer trailer in bytes:
+/// `alg (1) + reserved (3) + entry_count (8) + index_offset (8) + magic (8)`.
+pub const BUNDLE_TRAILER_BYTES: usize = 28;
+
+/// Fixed byte width of one sorted bundle index entry for `alg`:
+/// `kind (1) + digest (L) + frame_offset (8) + frame_len (4)`.
+pub(crate) const fn bundle_entry_bytes(alg: crate::hash::HashAlg) -> usize {
+    1 + alg.digest_len() + 8 + 4
+}
 
 /// The most bytes a request may take. The longest one asks for a name in a
 /// folder: its first byte, the hash algorithm byte, the longest hash (64
@@ -66,8 +80,14 @@ fn invalid(detail: &str) -> Error {
     }
 }
 
+/// Whether `tag` is a known request kind in 3.0.
+pub(crate) const fn is_known_request_tag(tag: u8) -> bool {
+    matches!(tag, ASK_RECORD..=ASK_HAVE)
+}
+
 /// What a receiver asks a peer for.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Request {
     /// The record of a root.
     Record(Root),
@@ -214,11 +234,14 @@ impl Request {
 
 /// Why a peer does not answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Refusal {
     /// It does not hold what was asked for.
     NotHeld,
     /// What was asked for lies outside the list or the file.
     OutOfRange,
+    /// It does not support the kind of request that was sent.
+    NotSupported,
 }
 
 impl Refusal {
@@ -226,6 +249,7 @@ impl Refusal {
         match self {
             Self::NotHeld => 1,
             Self::OutOfRange => 2,
+            Self::NotSupported => 3,
         }
     }
 }
@@ -244,7 +268,11 @@ impl HaveMap {
         if count > MAX_LIST_ITEMS {
             return Err(invalid("a map for more chunks than a file can have"));
         }
-        let length = count.div_ceil(8) as usize;
+        let byte_len = count.div_ceil(8);
+        let length = usize::try_from(byte_len).map_err(|_| Error::AllocationFailed {
+            resource: "a map of held chunks",
+            requested: byte_len,
+        })?;
         let mut bits = Vec::new();
         bits.try_reserve_exact(length)
             .map_err(|_| Error::AllocationFailed {
@@ -311,6 +339,7 @@ impl HaveMap {
 
 /// A frame, read.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Frame<'a> {
     /// A record: the whole frame.
     Record(&'a [u8]),
@@ -350,6 +379,7 @@ impl<'a> Frame<'a> {
             FRAME_REFUSED => match body {
                 [1] => Self::Refused(Refusal::NotHeld),
                 [2] => Self::Refused(Refusal::OutOfRange),
+                [3] => Self::Refused(Refusal::NotSupported),
                 _ => return Err(invalid("a refusal of an unknown kind")),
             },
             _ => return Err(invalid("a frame of an unknown kind")),
@@ -720,6 +750,10 @@ mod tests {
             Frame::decode(&refused_frame(Refusal::OutOfRange)).unwrap(),
             Frame::Refused(Refusal::OutOfRange)
         );
+        assert_eq!(
+            Frame::decode(&refused_frame(Refusal::NotSupported)).unwrap(),
+            Frame::Refused(Refusal::NotSupported)
+        );
         let map = HaveMap::new(3).unwrap();
         assert_eq!(Frame::decode(&have_frame(&map)).unwrap(), Frame::Have(map));
         assert_eq!(
@@ -731,13 +765,14 @@ mod tests {
             &[0x25],
             &[0x27],
             &[0x27, 0],
-            &[0x27, 3],
+            &[0x27, 4],
             &[0x27, 1, 1],
             &[0x28],
             &[0x1f],
         ] {
             assert!(Frame::decode(bad).is_err(), "{bad:?}");
         }
+        assert!(HaveMap::new(MAX_LIST_ITEMS + 1).is_err());
         let too_long = chunk_frame(&vec![0; MAX_CHUNK_BYTES + 1]);
         assert!(Frame::decode(&too_long).is_err());
         assert!(Frame::decode(&chunk_frame(&vec![0; MAX_CHUNK_BYTES])).is_ok());

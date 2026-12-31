@@ -16,10 +16,11 @@
 //! A frame never says which hash it belongs under. Its hash is worked out
 //! from its bytes.
 
+use crate::digests::{At, DigestMap, Wanted};
 use crate::fastcdc::StreamChunker;
 use crate::format::{
     ChunkRef, Chunking, FileList, FolderList, Kind, Record, Target, Totals, MAX_CHUNK_BYTES,
-    MAX_FOLDER_DEPTH, MAX_RECORD_BYTES,
+    MAX_FOLDER_DEPTH,
 };
 use crate::hash::{Hash, HashAlg, Root};
 use crate::store::{lent, load_record, missing, Store, Stored};
@@ -30,7 +31,7 @@ use crate::wire::{
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The most chunks one request asks for.
@@ -40,6 +41,11 @@ const CHUNKS_PER_REQUEST: u32 = 64;
 /// helps. A store on disk looks at a file for each, which takes tens of
 /// microseconds, and handing work to another thread takes about one.
 const LOOKS_BY_EACH: usize = 64;
+
+/// How many items of a file's list are taken in at once. What is kept about
+/// them while the store is asked takes a few bytes for each, whatever the
+/// length of the list.
+const ITEMS_AT_ONCE: usize = 1 << 14;
 
 fn invalid(detail: &str) -> Error {
     Error::InvalidData {
@@ -74,12 +80,32 @@ pub struct Summary {
     pub files: u64,
 }
 
+/// Options for taking in or reading a tree from a peer or bundle.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IntakeOptions {
+    pub(crate) allow_fixed: bool,
+}
+
+impl IntakeOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Accepts trees chunked with `fixed-<n>`, which is for tests and refused
+    /// by default.
+    pub fn allow_fixed_chunking(mut self, on: bool) -> Self {
+        self.allow_fixed = on;
+        self
+    }
+}
+
 /// How a held tree is checked, beyond what is always checked.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VerifyOptions {
     rechunk: bool,
     discard: bool,
     workers: usize,
+    allow_fixed: bool,
 }
 
 impl VerifyOptions {
@@ -111,6 +137,13 @@ impl VerifyOptions {
         self.workers = workers;
         self
     }
+
+    /// Accepts trees chunked with `fixed-<n>`, which is for tests and refused
+    /// by default.
+    pub fn allow_fixed_chunking(mut self, on: bool) -> Self {
+        self.allow_fixed = on;
+        self
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -122,6 +155,8 @@ struct Mode {
     /// How many threads look in the store at once for the chunks of a list.
     /// Zero is one for each core.
     threads: usize,
+    /// Whether `fixed-<n>` test chunking is accepted.
+    allow_fixed: bool,
 }
 
 struct FolderSlot {
@@ -140,9 +175,28 @@ struct FileSlot {
 
 struct ChunkSlot {
     length: u32,
-    /// Where the chunk was first listed, while it is not held: the file,
-    /// by the order it was named in, and the chunk's number there.
-    wanted_at: Option<(u64, u64)>,
+    /// Where the chunk was first listed, while it is not held: the file, by
+    /// the order it was named in, and the chunk's number there. [`HELD`] in
+    /// place of the file says that it is held.
+    order: u64,
+    number: u64,
+}
+
+/// No file is named in this place: it would be the last of 2^64.
+const HELD: u64 = u64::MAX;
+
+impl ChunkSlot {
+    fn wanted_at(&self) -> Option<At> {
+        (self.order != HELD).then_some((self.order, self.number))
+    }
+
+    fn want(&mut self, (order, number): At) {
+        (self.order, self.number) = (order, number);
+    }
+
+    fn hold(&mut self) {
+        self.order = HELD;
+    }
 }
 
 /// Takes one tree into a store, checking every part as it arrives.
@@ -167,13 +221,13 @@ pub struct Intake<'s> {
     record: Option<Record>,
     /// How the files are chunked, for a tree that has no record yet.
     measuring: Option<Chunking>,
-    folders: HashMap<Hash, FolderSlot>,
-    files: HashMap<Hash, FileSlot>,
-    chunks: HashMap<Hash, ChunkSlot>,
+    folders: DigestMap<FolderSlot>,
+    files: DigestMap<FileSlot>,
+    chunks: DigestMap<ChunkSlot>,
     /// Lists that are named and not held, in the order they were named.
     wanted_lists: BTreeMap<u64, Target>,
     /// Chunks that are named and not held, by where they were first listed.
-    wanted_chunks: BTreeMap<(u64, u64), Hash>,
+    wanted_chunks: Wanted,
     file_by_order: HashMap<u64, Hash>,
     next_order: u64,
     counted: Totals,
@@ -189,25 +243,32 @@ impl<'s> Intake<'s> {
     /// Starts taking in the tree with this root. If the store holds the
     /// tree's record, everything else it holds of the tree is found now.
     pub fn new(store: &'s dyn Store, root: Root) -> Result<Self> {
+        Self::with_options(store, root, IntakeOptions::new())
+    }
+
+    /// Starts taking in the tree with this root and explicit options.
+    pub fn with_options(store: &'s dyn Store, root: Root, options: IntakeOptions) -> Result<Self> {
         let mode = Mode {
             discard: true,
+            allow_fixed: options.allow_fixed,
             ..Mode::default()
         };
         Self::with_mode(store, root, mode)
     }
 
     fn bare(store: &'s dyn Store, root: Root, mode: Mode) -> Self {
+        let alg = root.alg();
         Self {
             store,
             root,
             mode,
             record: None,
             measuring: None,
-            folders: HashMap::new(),
-            files: HashMap::new(),
-            chunks: HashMap::new(),
+            folders: DigestMap::new(alg),
+            files: DigestMap::new(alg),
+            chunks: DigestMap::new(alg),
             wanted_lists: BTreeMap::new(),
-            wanted_chunks: BTreeMap::new(),
+            wanted_chunks: Wanted::new(alg),
             file_by_order: HashMap::new(),
             next_order: 0,
             counted: Totals::default(),
@@ -246,6 +307,7 @@ impl<'s> Intake<'s> {
     ) -> Result<Totals> {
         let mode = Mode {
             threads,
+            allow_fixed: true,
             ..Mode::default()
         };
         let mut intake = Self::bare(store, Root::from_hash(Hash::zero(top.alg())), mode);
@@ -288,10 +350,9 @@ impl<'s> Intake<'s> {
 
     /// The longest chunk the tree's way of chunking allows.
     fn longest_chunk(&self) -> usize {
-        match self.record.as_ref().map(Record::chunking) {
-            Some(Chunking::Fixed(length)) => length.get() as usize,
-            _ => MAX_CHUNK_BYTES,
-        }
+        self.record.as_ref().map_or(MAX_CHUNK_BYTES, |record| {
+            record.chunking().max_chunk_bytes()
+        })
     }
 
     /// The longest frame that a stream of this tree can hold, whatever comes
@@ -301,14 +362,15 @@ impl<'s> Intake<'s> {
     /// that the record gives the tree. What the store holds already may
     /// come too, and is passed over, so this does not shrink as lists come.
     pub fn frame_limit(&self) -> usize {
+        let record_max = self.root.alg().max_record_bytes();
         let Some(record) = &self.record else {
-            return MAX_RECORD_BYTES;
+            return record_max;
         };
         usize::try_from(record.totals().list_bytes)
             .unwrap_or(usize::MAX)
             .max(self.longest_chunk())
             .saturating_add(1)
-            .max(MAX_RECORD_BYTES)
+            .max(record_max)
     }
 
     /// The longest frame that can answer one of this intake's requests. A
@@ -318,7 +380,7 @@ impl<'s> Intake<'s> {
     /// chunk is no longer than the tree's way of chunking allows.
     pub fn answer_limit(&self, request: &Request) -> usize {
         let limit = match request {
-            Request::Record(_) => MAX_RECORD_BYTES,
+            Request::Record(_) => self.root.alg().max_record_bytes(),
             Request::Folder(_) => self.lists_left().saturating_add(1),
             Request::File(file) => {
                 let most = match (&self.record, self.files.get(file)) {
@@ -338,7 +400,15 @@ impl<'s> Intake<'s> {
         limit.max(2)
     }
 
+    fn check_chunking_allowed(&self, chunking: Chunking) -> Result<()> {
+        if !self.mode.allow_fixed && !chunking.is_content_defined() {
+            return Err(invalid("fixed chunking is for tests and is not enabled"));
+        }
+        Ok(())
+    }
+
     fn begin(&mut self, record: Record) -> Result<()> {
+        self.check_chunking_allowed(record.chunking())?;
         let top = record.top();
         self.record = Some(record);
         self.refer(top)?;
@@ -384,33 +454,52 @@ impl<'s> Intake<'s> {
         }
     }
 
-    /// Whether the store holds the chunk of each of `items`, in their order:
-    /// asked on several threads at once where there are enough of them to
-    /// share.
-    fn held_of(&self, items: &[(u64, &ChunkRef)]) -> Vec<Result<bool>> {
-        let threads = match self.mode.threads {
-            0 => cores(),
-            threads => threads,
+    /// Marks in `held` which of the `items` at the places `fresh` name a chunk
+    /// that the store holds: asked on several threads at once where there are
+    /// enough of them to share. On error, returns the first failing place and
+    /// its error (every earlier place in `fresh` has its result stored in `held`).
+    fn held_of(
+        &self,
+        items: &[ChunkRef],
+        fresh: &[u32],
+        held: &[AtomicBool],
+    ) -> std::result::Result<(), (u32, Error)> {
+        let look = |place: u32| {
+            let here = self.holds(&items[place as usize])?;
+            held[place as usize].store(here, Ordering::Relaxed);
+            Ok(())
         };
-        let workers = (items.len() / LOOKS_BY_EACH).clamp(1, threads);
+        // Only a list with chunks to share out asks how many cores there are:
+        // the system is asked each time, and on Linux that reads files.
+        let workers = match (fresh.len() / LOOKS_BY_EACH, self.mode.threads) {
+            (0 | 1, _) => 1,
+            (enough, 0) => enough.min(cores()),
+            (enough, threads) => enough.min(threads),
+        };
         if workers == 1 {
-            return items.iter().map(|(_, item)| self.holds(item)).collect();
+            for &place in fresh {
+                if let Err(error) = look(place) {
+                    return Err((place, error));
+                }
+            }
+            return Ok(());
         }
         let next = AtomicUsize::new(0);
-        let work = || {
-            let mut found = Vec::new();
-            loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some((_, item)) = items.get(index) else {
-                    return found;
-                };
-                found.push((index, self.holds(item)));
+        let work = || loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let &place = fresh.get(index)?;
+            if let Err(error) = look(place) {
+                // Every place before this one is with a thread by now, so the
+                // first error is among what the threads give.
+                next.store(fresh.len(), Ordering::Relaxed);
+                return Some((place, error));
             }
         };
-        let mut found: Vec<(usize, Result<bool>)> =
-            on_threads(workers, &work).into_iter().flatten().collect();
-        found.sort_unstable_by_key(|(index, _)| *index);
-        found.into_iter().map(|(_, held)| held).collect()
+        on_threads(workers, &work)
+            .into_iter()
+            .flatten()
+            .min_by_key(|(place, _)| *place)
+            .map_or(Ok(()), Err)
     }
 
     /// Whether the store holds the chunk that `item` names. The chunk's
@@ -462,24 +551,24 @@ impl<'s> Intake<'s> {
         match target.kind {
             Kind::Folder => {
                 self.folders.insert(
-                    target.hash,
+                    &target.hash,
                     FolderSlot {
                         size: target.size,
                         order,
                         held: false,
                         inside: Vec::new(),
                     },
-                );
+                )?;
             }
             Kind::File => {
                 self.files.insert(
-                    target.hash,
+                    &target.hash,
                     FileSlot {
                         size: target.size,
                         order,
                         held: false,
                     },
-                );
+                )?;
                 self.file_by_order.insert(order, target.hash);
             }
         }
@@ -567,40 +656,6 @@ impl<'s> Intake<'s> {
         Ok(())
     }
 
-    fn count_chunk(&mut self, length: u32) -> Result<()> {
-        self.counted.chunks = self
-            .counted
-            .chunks
-            .checked_add(1)
-            .ok_or(Error::SizeOverflow { field: "chunks" })?;
-        self.counted.chunk_bytes = self
-            .counted
-            .chunk_bytes
-            .checked_add(u64::from(length))
-            .ok_or(Error::SizeOverflow {
-                field: "chunk bytes",
-            })?;
-        let Some(record) = &self.record else {
-            return Ok(());
-        };
-        let recorded = record.totals();
-        if self.counted.chunks > recorded.chunks {
-            return Err(Error::TotalsMismatch {
-                field: "chunks",
-                recorded: recorded.chunks,
-                counted: self.counted.chunks,
-            });
-        }
-        if self.counted.chunk_bytes > recorded.chunk_bytes {
-            return Err(Error::TotalsMismatch {
-                field: "chunk bytes",
-                recorded: recorded.chunk_bytes,
-                counted: self.counted.chunk_bytes,
-            });
-        }
-        Ok(())
-    }
-
     /// Takes a folder's list that is named, and notes what it names.
     fn admit_folder(&mut self, list: &FolderList) -> Result<()> {
         let slot = self.folders.get_mut(list.hash()).ok_or(Error::Invariant {
@@ -649,60 +704,57 @@ impl<'s> Intake<'s> {
         let order = slot.order;
         self.wanted_lists.remove(&order);
         self.count_list_bytes(list.encoded_len())?;
-        // The chunks that this list names for the first time are counted in
-        // their order, up to the first that is wrong.
-        let mut first: HashMap<Hash, u32> = HashMap::new();
-        let mut fresh: Vec<(u64, &ChunkRef)> = Vec::new();
-        let mut wrong = None;
-        for (number, item) in (0_u64..).zip(list.items()) {
-            let known = self
-                .chunks
-                .get(&item.hash)
-                .map(|slot| slot.length)
-                .or_else(|| first.get(&item.hash).copied());
-            if let Some(length) = known {
-                if length != item.length {
-                    wrong = Some(Error::SizeMismatch {
-                        what: "a chunk that is listed with two lengths",
-                        expected: u64::from(length),
-                        actual: u64::from(item.length),
-                    });
+        let items = list.items();
+        // Room for the chunks is taken once, so that the map never holds an
+        // old table beside a new one. The list in hand and the record both
+        // bound it: neither alone takes memory that nothing stands for. A tree
+        // that has no record yet may list one chunk over and over, so its map
+        // grows with the chunks that are different.
+        if let Some(record) = &self.record {
+            let left = record.totals().chunks.saturating_sub(self.counted.chunks);
+            let left = usize::try_from(left).unwrap_or(usize::MAX);
+            self.chunks.reserve(items.len().min(left));
+        }
+        let mut fresh = Vec::new();
+        let mut held = Vec::new();
+        let mut number = 0_u64;
+        for items in items.chunks(ITEMS_AT_ONCE) {
+            // The chunks that these items name for the first time are counted
+            // in their order, up to the first that is wrong.
+            fresh.clear();
+            let named = self.name_chunks(items, (order, number), &mut fresh);
+            // Whether the store holds each of them is asked on several threads
+            // at once: a store on disk looks at a file for each, and a list
+            // can name a great many. Only the chunks before the first that is
+            // wrong are asked about, and the answers are taken in their order,
+            // so the error is that of the first chunk that is wrong, as it
+            // would be if each were asked about in turn.
+            held.clear();
+            held.resize_with(items.len(), AtomicBool::default);
+            let held_result = self.held_of(items, &fresh, &held);
+            let commit_up_to = match &held_result {
+                Ok(()) => u32::MAX,
+                Err((err_place, _)) => *err_place,
+            };
+            for &place in &fresh {
+                if place >= commit_up_to {
                     break;
                 }
-                continue;
+                let hash = &items[place as usize].hash;
+                if !held[place as usize].load(Ordering::Relaxed) {
+                    self.wanted_chunks
+                        .insert((order, number + u64::from(place)), hash)?;
+                } else if let Some(slot) = self.chunks.get_mut(hash) {
+                    slot.hold();
+                }
             }
-            if let Err(error) = self.count_chunk(item.length) {
-                wrong = Some(error);
-                break;
+            if let Err((_, error)) = held_result {
+                return Err(error);
             }
-            first.insert(item.hash, item.length);
-            fresh.push((number, item));
+            named?;
+            number += items.len() as u64;
         }
-        // Whether the store holds each of them is asked on several threads
-        // at once: a store on disk looks at a file for each, and a list can
-        // name a great many. Only the chunks before the first that is wrong
-        // are asked about, and the answers are taken in their order, so the
-        // error is that of the first chunk that is wrong, as it would be if
-        // each were asked about in turn.
-        let held = self.held_of(&fresh);
-        for ((number, item), held) in fresh.into_iter().zip(held) {
-            let held = held?;
-            let wanted_at = (!held).then_some((order, number));
-            if let Some(at) = wanted_at {
-                self.wanted_chunks.insert(at, item.hash);
-            }
-            self.chunks.insert(
-                item.hash,
-                ChunkSlot {
-                    length: item.length,
-                    wanted_at,
-                },
-            );
-        }
-        if let Some(error) = wrong {
-            return Err(error);
-        }
-        if self.mode.rechunk && chunking == Chunking::FastCdcV1 {
+        if self.mode.rechunk && chunking.is_content_defined() {
             self.to_rechunk.push(*list.hash());
         }
         Ok(())
@@ -710,17 +762,31 @@ impl<'s> Intake<'s> {
 
     /// Hashes again every chunk of this tree that the store holds, several
     /// at once. A chunk whose bytes are not what its hash says is damaged.
-    fn rehash_held(&mut self, workers: usize) -> Result<()> {
-        let mut held: Vec<ChunkRef> = self
-            .chunks
-            .iter()
-            .filter(|(_, slot)| slot.wanted_at.is_none())
-            .map(|(hash, slot)| ChunkRef {
-                hash: *hash,
-                length: slot.length,
-            })
-            .collect();
-        held.sort_unstable_by_key(|item| item.hash);
+    fn rehash_held(&self, workers: usize) -> Result<()> {
+        match &self.chunks {
+            DigestMap::Short(chunks) => self.rehash(chunks, Hash::from_sha256, workers),
+            DigestMap::Long(chunks) => self.rehash(chunks, Hash::from_sha3_512, workers),
+        }
+    }
+
+    fn rehash<const N: usize>(
+        &self,
+        chunks: &HashMap<[u8; N], ChunkSlot>,
+        hash_of: fn([u8; N]) -> Hash,
+        workers: usize,
+    ) -> Result<()> {
+        // In the order of their hashes. The first eight bytes of a hash settle
+        // nearly every comparison, and the rest is read where it is kept, so a
+        // chunk takes 24 bytes here however long its hash is.
+        let mut held: Vec<(u64, &[u8; N], u32)> = Vec::with_capacity(chunks.len());
+        held.extend(
+            chunks
+                .iter()
+                .filter(|(_, slot)| slot.wanted_at().is_none())
+                .map(|(digest, slot)| (first_word(digest), digest, slot.length)),
+        );
+        held.sort_unstable();
+        let hash_at = |index: usize| hash_of(*held[index].1);
         let store = self.store;
         let next = AtomicUsize::new(0);
         // Gives the places, in `held`, of the chunks that are damaged.
@@ -728,8 +794,12 @@ impl<'s> Intake<'s> {
             let mut spoiled = Vec::new();
             loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(item) = held.get(index) else {
+                let Some(&(_, digest, length)) = held.get(index) else {
                     return Ok(spoiled);
+                };
+                let item = ChunkRef {
+                    hash: hash_of(*digest),
+                    length,
                 };
                 let mut sound = false;
                 let found = lent(store, Stored::Chunk, &item.hash, &mut |bytes| {
@@ -765,12 +835,40 @@ impl<'s> Intake<'s> {
         }
         spoiled.sort_unstable();
         for &index in &spoiled {
-            self.damaged(Stored::Chunk, &held[index].hash, "a stored chunk")?;
+            self.damaged(Stored::Chunk, &hash_at(index), "a stored chunk")?;
         }
         match spoiled.first() {
-            Some(&index) => Err(missing("the chunk", &held[index].hash)),
+            Some(&index) => Err(missing("the chunk", &hash_at(index))),
             None => Ok(()),
         }
+    }
+
+    /// Notes the chunks that `items` name for the first time, as wanted, and
+    /// counts them, up to the first that is wrong. The first item is at `at`.
+    /// The places of those chunks among `items` go to `fresh`.
+    fn name_chunks(&mut self, items: &[ChunkRef], at: At, fresh: &mut Vec<u32>) -> Result<()> {
+        for (place, item) in (0_u32..).zip(items) {
+            let slot = ChunkSlot {
+                length: item.length,
+                order: at.0,
+                number: at.1 + u64::from(place),
+            };
+            let (counted, record) = (&mut self.counted, self.record.as_ref());
+            match self.chunks.find_or_insert(&item.hash, || {
+                count_chunk(counted, record, item.length).map(|()| slot)
+            })? {
+                None => fresh.push(place),
+                Some(known) if known.length == item.length => {}
+                Some(known) => {
+                    return Err(Error::SizeMismatch {
+                        what: "a chunk that is listed with two lengths",
+                        expected: u64::from(known.length),
+                        actual: u64::from(item.length),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Chunks again every file that is held whole, and holds the result
@@ -785,7 +883,7 @@ impl<'s> Intake<'s> {
             let whole = list.items().iter().all(|item| {
                 self.chunks
                     .get(&item.hash)
-                    .is_some_and(|slot| slot.wanted_at.is_none())
+                    .is_some_and(|slot| slot.wanted_at().is_none())
             });
             if whole {
                 self.rechunk(&list)?;
@@ -796,6 +894,7 @@ impl<'s> Intake<'s> {
 
     /// Chunks a file's bytes again, and holds the result against its list.
     fn rechunk(&mut self, list: &FileList) -> Result<()> {
+        let chunking = self.chunking()?;
         let store = self.store;
         let chunker = self.chunker.get_or_insert_with(StreamChunker::new);
         let mut unread = list.items().iter();
@@ -803,8 +902,8 @@ impl<'s> Intake<'s> {
         let mut unchunked = list.items().iter();
         let mischunked = || invalid("the chunks of a file do not end where its bytes say they end");
         chunker.cut(
-            Chunking::FastCdcV1,
-            2 * MAX_CHUNK_BYTES,
+            chunking,
+            2 * chunking.max_chunk_bytes(),
             |buffer| loop {
                 if let Some((bytes, at)) = &mut current {
                     if *at < bytes.len() {
@@ -943,6 +1042,7 @@ impl<'s> Intake<'s> {
                         "a record uses another hash algorithm than its root",
                     ));
                 }
+                self.check_chunking_allowed(record.chunking())?;
                 self.store.put(Stored::Record, self.root.as_hash(), frame)?;
                 self.taking(|intake| intake.begin(record))?;
                 Ok(Accepted { what, kept: true })
@@ -1046,7 +1146,7 @@ impl<'s> Intake<'s> {
             })
             .collect();
         let mut span: Option<(u64, u64, u32)> = None;
-        for &(order, number) in self.wanted_chunks.keys() {
+        for (order, number) in self.wanted_chunks.places() {
             if let Some((span_order, start, count)) = &mut span {
                 if *span_order == order
                     && *start + u64::from(*count) == number
@@ -1096,7 +1196,7 @@ impl<'s> Intake<'s> {
                 };
                 (*start..start.saturating_add(u64::from(*count)))
                     .map_while(|number| self.wanted_chunks.get(&(order, number)))
-                    .map(|hash| Arrived::Chunk(*hash))
+                    .map(Arrived::Chunk)
                     .collect()
             }
             _ => Vec::new(),
@@ -1154,9 +1254,9 @@ impl<'s> Intake<'s> {
         if self.failed {
             return Err(Error::IntakeFailed);
         }
-        if let Some(hash) = self.wanted_chunks.values().next() {
+        if let Some(hash) = self.wanted_chunks.first() {
             if self.record.is_some() && self.wanted_lists.is_empty() {
-                return Err(missing("the chunk", hash));
+                return Err(missing("the chunk", &hash));
             }
         }
         self.finish_lists()
@@ -1206,6 +1306,48 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The first eight bytes of a digest, in the order that digests sort in.
+fn first_word<const N: usize>(digest: &[u8; N]) -> u64 {
+    digest
+        .first_chunk()
+        .map_or(0, |bytes| u64::from_be_bytes(*bytes))
+}
+
+/// Counts a chunk that is named for the first time, and holds the count to
+/// the record, if there is one yet.
+fn count_chunk(counted: &mut Totals, record: Option<&Record>, length: u32) -> Result<()> {
+    counted.chunks = counted
+        .chunks
+        .checked_add(1)
+        .ok_or(Error::SizeOverflow { field: "chunks" })?;
+    counted.chunk_bytes =
+        counted
+            .chunk_bytes
+            .checked_add(u64::from(length))
+            .ok_or(Error::SizeOverflow {
+                field: "chunk bytes",
+            })?;
+    let Some(record) = record else {
+        return Ok(());
+    };
+    let recorded = record.totals();
+    if counted.chunks > recorded.chunks {
+        return Err(Error::TotalsMismatch {
+            field: "chunks",
+            recorded: recorded.chunks,
+            counted: counted.chunks,
+        });
+    }
+    if counted.chunk_bytes > recorded.chunk_bytes {
+        return Err(Error::TotalsMismatch {
+            field: "chunk bytes",
+            recorded: recorded.chunk_bytes,
+            counted: counted.chunk_bytes,
+        });
+    }
+    Ok(())
+}
+
 /// Takes one chunk frame in, on whichever thread: hashes it, finds the slot
 /// of the chunk in `slots`, and keeps the chunk, with the checks of
 /// [`Intake::accept`], in its order. Gives the chunk's hash, and where it
@@ -1214,7 +1356,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn take_chunk(
     store: &dyn Store,
     alg: HashAlg,
-    slots: &Mutex<&mut HashMap<Hash, ChunkSlot>>,
+    slots: &Mutex<&mut DigestMap<ChunkSlot>>,
     frame: &[u8],
     expected: Option<Arrived>,
 ) -> Result<(Hash, Option<(u64, u64)>)> {
@@ -1238,7 +1380,7 @@ fn take_chunk(
         let slot = slots
             .get_mut(&hash)
             .ok_or(Error::NotWanted { what: "a chunk" })?;
-        let Some(at) = slot.wanted_at else {
+        let Some(at) = slot.wanted_at() else {
             return Ok((hash, None));
         };
         if slot.length as usize != body.len() {
@@ -1248,7 +1390,7 @@ fn take_chunk(
                 actual: body.len() as u64,
             });
         }
-        slot.wanted_at = None;
+        slot.hold();
         at
     };
     match store.put(Stored::Chunk, &hash, body) {
@@ -1256,7 +1398,7 @@ fn take_chunk(
         Err(error) => {
             // Not kept, so it is wanted still.
             if let Some(slot) = lock(slots).get_mut(&hash) {
-                slot.wanted_at = Some(at);
+                slot.want(at);
             }
             Err(error)
         }
@@ -1330,6 +1472,12 @@ impl ChunkFrames {
     /// Whether the frame that was read last is a chunk's.
     pub(crate) fn next_is_chunk(&self) -> bool {
         self.memory.get(self.held_bytes()) == Some(&FRAME_CHUNK)
+    }
+
+    /// Byte length of the frame that was read last (excluding its 4-byte
+    /// length prefix).
+    pub(crate) fn next_frame_len(&self) -> usize {
+        self.memory.len().saturating_sub(self.held_bytes())
     }
 
     /// Moves the frame that was read last into `frame`, which is emptied
@@ -1449,6 +1597,12 @@ impl<'scope, 'env, 'a: 'scope, 's: 'scope> TakingIn<'scope, 'env, 'a, 's> {
         self.held.next_is_chunk()
     }
 
+    /// Byte length of the frame that was read last (excluding its 4-byte
+    /// length prefix).
+    pub(crate) fn next_frame_len(&self) -> usize {
+        self.held.next_frame_len()
+    }
+
     /// Holds the frame that was read last, as [`ChunkFrames::hold`] does.
     pub(crate) fn hold(&mut self, expected: Option<Arrived>) -> Result<()> {
         self.held.hold(expected);
@@ -1532,6 +1686,7 @@ pub fn verify_with(store: &dyn Store, root: &Root, options: VerifyOptions) -> Re
         rechunk: options.rechunk,
         discard: options.discard,
         threads: options.workers,
+        allow_fixed: options.allow_fixed,
     };
     let mut intake = Intake::with_mode(store, *root, mode)?;
     intake.rehash_held(options.workers)?;

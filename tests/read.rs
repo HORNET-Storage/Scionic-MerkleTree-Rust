@@ -3,14 +3,14 @@
 mod support;
 
 use scionic_merkletree::{
-    build, file_of, lookup, read_file, read_file_to_vec, read_open, read_range, record_of,
-    unwritable_on_windows, verify, write_to_disk, write_to_disk_with, Builder, Entry, Error,
-    ExtraData, HashAlg, Kind, MemoryStore, OpenFile, Root, Store, Stored, Target, WriteOptions,
-    DEFAULT_MAX_WRITTEN_ENTRIES,
+    build, file_of, lookup, read_file, read_file_to_vec, read_file_to_vec_within, read_open,
+    read_range, record_of, unwritable_on_windows, write_to_disk, write_to_disk_with, Builder,
+    Entry, Error, ExtraData, HashAlg, Kind, MemoryStore, OpenFile, Root, Store, Stored, Target,
+    WriteOptions, DEFAULT_MAX_WRITTEN_ENTRIES,
 };
 use std::fs;
 use std::path::Path;
-use support::{bytes, sample_tree, small_chunks, small_options, write, TempDir};
+use support::{bytes, sample_tree, small_chunks, small_options, verify_fixed, write, TempDir};
 
 fn entry(name: &str, target: Target) -> Entry {
     Entry::new(name, target, ExtraData::new()).unwrap()
@@ -69,7 +69,7 @@ fn a_small_tree_that_stands_for_more_folders_than_a_disk_holds_is_not_written() 
     let root = builder.finish(folder, ExtraData::new()).unwrap();
     // To hold and to check, it is a tree like any other: 101 small lists.
     assert_eq!(store.count(Stored::FolderList), 101);
-    assert_eq!(verify(&store, &root).unwrap().folders, 101);
+    assert_eq!(verify_fixed(&store, &root).unwrap().folders, 101);
 
     // Written out, it would be more folders than there are numbers for.
     // They are counted, each folder once, before anything is made.
@@ -158,6 +158,15 @@ fn every_stretch_of_a_file_reads_back() {
         }
     }
     assert_eq!(read_file_to_vec(&store, &file).unwrap(), data);
+    assert_eq!(read_file_to_vec_within(&store, &file, 100).unwrap(), data);
+    assert!(matches!(
+        read_file_to_vec_within(&store, &file, 99),
+        Err(Error::LimitExceeded {
+            limit: 99,
+            requested: 100,
+            ..
+        })
+    ));
     let mut out = Vec::new();
     assert!(read_range(&store, &file, 0, 101, &mut out).is_err());
     assert!(read_range(&store, &file, 101, 0, &mut out).is_err());
@@ -214,6 +223,15 @@ fn a_file_with_a_chunk_missing_gives_an_error_and_no_bytes() {
     store.remove(Stored::Chunk, &chunk.hash).unwrap();
     store.put(Stored::Chunk, &chunk.hash, &honest).unwrap();
     assert_eq!(read_file_to_vec(&store, &file).unwrap(), data);
+    assert_eq!(read_file_to_vec_within(&store, &file, 100).unwrap(), data);
+    assert!(matches!(
+        read_file_to_vec_within(&store, &file, 99),
+        Err(Error::LimitExceeded {
+            limit: 99,
+            requested: 100,
+            ..
+        })
+    ));
 }
 
 #[test]

@@ -3,11 +3,14 @@
 mod support;
 
 use scionic_merkletree::{
-    file_of, folder_of, lookup, record_of, verify, verify_with, Builder, ChunkRef, Chunking, Entry,
-    Error, ExtraData, FileList, Hash, HashAlg, MemoryStore, Record, Root, Store, Stored, Target,
-    Totals, VerifyOptions,
+    export, fetch, fetch_with, file_of, folder_of, import, import_with, lookup, record_of, verify,
+    verify_with, Builder, ChunkRef, Chunking, Entry, Error, ExtraData, FileList, Hash, HashAlg,
+    Intake, IntakeOptions, MemoryStore, Record, Remote, Root, Store, Stored, Target, Totals,
+    VerifyOptions,
 };
-use support::{bytes, sample_tree, small_chunks};
+use support::{
+    bytes, contents, fixed_verify_options, sample_tree, small_chunks, verify_fixed, TestPeer,
+};
 
 /// Puts other bytes under a hash that the store holds already.
 fn swap(store: &MemoryStore, kind: Stored, hash: &Hash, bytes: &[u8]) {
@@ -26,8 +29,8 @@ fn entry(name: &str, target: Target) -> Entry {
 #[test]
 fn a_whole_tree_checks_and_a_missing_part_is_named() {
     let (_temp, store, root) = sample_tree("verify-missing");
-    verify(&store, &root).unwrap();
-    verify_with(&store, &root, VerifyOptions::new().rechunk(true)).unwrap();
+    verify_fixed(&store, &root).unwrap();
+    verify_with(&store, &root, fixed_verify_options().rechunk(true)).unwrap();
 
     let model = lookup(&store, &root, "weights/model.bin")
         .unwrap()
@@ -43,7 +46,7 @@ fn a_whole_tree_checks_and_a_missing_part_is_named() {
     ] {
         let bytes = kept(&store, kind, &hash);
         store.remove(kind, &hash).unwrap();
-        match verify(&store, &root) {
+        match verify_fixed(&store, &root) {
             Err(Error::Missing {
                 what: named,
                 hash: missing,
@@ -54,7 +57,7 @@ fn a_whole_tree_checks_and_a_missing_part_is_named() {
             other => panic!("{what} was not missed: {other:?}"),
         }
         store.put(kind, &hash, &bytes).unwrap();
-        verify(&store, &root).unwrap();
+        verify_fixed(&store, &root).unwrap();
     }
 }
 
@@ -121,7 +124,7 @@ fn bytes_that_changed_in_the_store_are_found() {
     for (kind, hash, forged, what) in cases {
         let honest = kept(&store, kind, &hash);
         swap(&store, kind, &hash, &forged);
-        let verdict = verify(&store, &root);
+        let verdict = verify_fixed(&store, &root);
         assert!(
             matches!(
                 verdict,
@@ -130,7 +133,7 @@ fn bytes_that_changed_in_the_store_are_found() {
             "{what}: {verdict:?}"
         );
         swap(&store, kind, &hash, &honest);
-        verify(&store, &root).unwrap();
+        verify_fixed(&store, &root).unwrap();
     }
 }
 
@@ -191,7 +194,7 @@ fn a_record_with_wrong_totals_is_refused() {
         store
             .put(Stored::Record, forged_root.as_hash(), &forged.encode())
             .unwrap();
-        match verify(&store, &forged_root) {
+        match verify_fixed(&store, &forged_root) {
             Err(Error::TotalsMismatch { field: named, .. }) => assert_eq!(named, field),
             other => panic!("{totals:?} passed: {other:?}"),
         }
@@ -230,7 +233,7 @@ fn an_entry_cannot_give_what_is_under_it_another_size() {
         .folder(vec![entry("d", folder), entry("f", file)])
         .unwrap();
     let root = builder.finish(top, ExtraData::new()).unwrap();
-    assert_eq!(verify(&store, &root).unwrap().record.top().size, 140);
+    assert_eq!(verify_fixed(&store, &root).unwrap().record.top().size, 140);
 }
 
 /// Puts a file into a store by hand, with whatever chunks it is given.
@@ -276,40 +279,46 @@ fn every_file_is_held_to_the_way_its_tree_was_chunked() {
     assert!(Builder::new(&store, Chunking::FastCdcV1)
         .finish(even, ExtraData::new())
         .is_err());
-    // A file of one small chunk fits either way.
+    // A file of one small chunk fits any chunking profile.
     let single = file_by_hand(&store, &[&short]);
-    for chunking in [small_chunks(), Chunking::FastCdcV1] {
+    for chunking in [small_chunks(), Chunking::FastCdcV1, Chunking::FastCdc256kV1] {
         let root = Builder::new(&store, chunking)
             .finish(single, ExtraData::new())
             .unwrap();
-        verify(&store, &root).unwrap();
+        let options = VerifyOptions::new().allow_fixed_chunking(chunking.fixed_size().is_some());
+        verify_with(&store, &root, options).unwrap();
     }
 }
 
 #[test]
 fn chunking_again_finds_a_file_that_was_chunked_another_way() {
     let data = bytes("scionic-fastcdc-v1:corpus:random_3mib", 3 << 20);
-    let store = MemoryStore::new();
-    let mut builder = Builder::new(&store, Chunking::FastCdcV1);
-    let honest = builder.file_from_bytes(&data).unwrap();
-    let root = builder.finish(honest, ExtraData::new()).unwrap();
-    let rechunk = VerifyOptions::new().rechunk(true);
-    verify_with(&store, &root, rechunk).unwrap();
+    for (chunking, split_at) in [
+        (Chunking::FastCdcV1, 3 << 19),
+        (Chunking::FastCdc256kV1, 1 << 20),
+    ] {
+        let store = MemoryStore::new();
+        let mut builder = Builder::new(&store, chunking);
+        let honest = builder.file_from_bytes(&data).unwrap();
+        let root = builder.finish(honest, ExtraData::new()).unwrap();
+        let rechunk = VerifyOptions::new().rechunk(true);
+        verify_with(&store, &root, rechunk).unwrap();
 
-    // The same bytes, cut in the middle. Each half is long enough to pass
-    // for a chunk that the chunker made, so its lengths alone give nothing
-    // away. It is another file: the same bytes under another hash.
-    let forged = file_by_hand(&store, &[&data[..3 << 19], &data[3 << 19..]]);
-    assert_eq!(forged.size, honest.size);
-    assert_ne!(forged.hash, honest.hash);
-    let forged_root = Builder::new(&store, Chunking::FastCdcV1)
-        .finish(forged, ExtraData::new())
-        .unwrap();
-    verify(&store, &forged_root).unwrap();
-    assert!(matches!(
-        verify_with(&store, &forged_root, rechunk),
-        Err(Error::InvalidData { .. })
-    ));
+        // The same bytes, cut in the middle. Each half is long enough to pass
+        // for a chunk that the chunker made, so its lengths alone give nothing
+        // away. It is another file: the same bytes under another hash.
+        let forged = file_by_hand(&store, &[&data[..split_at], &data[split_at..]]);
+        assert_eq!(forged.size, honest.size);
+        assert_ne!(forged.hash, honest.hash);
+        let forged_root = Builder::new(&store, chunking)
+            .finish(forged, ExtraData::new())
+            .unwrap();
+        verify(&store, &forged_root).unwrap();
+        assert!(matches!(
+            verify_with(&store, &forged_root, rechunk),
+            Err(Error::InvalidData { .. })
+        ));
+    }
 }
 
 #[test]
@@ -385,8 +394,57 @@ fn a_tree_is_checked_by_its_root_and_by_nothing_else() {
         .folder(vec![entry("one", weights), entry("two", weights)])
         .unwrap();
     let twice = builder.finish(top, ExtraData::new()).unwrap();
-    let summary = verify(&store, &twice).unwrap();
+    let summary = verify_fixed(&store, &twice).unwrap();
     assert_eq!(summary.folders, 3, "the top, `weights` and `shards`");
     assert_eq!(summary.record.top().size, 2 * weights.size);
     assert_eq!(folder_of(&store, &top).unwrap().count(), 2);
+}
+
+#[test]
+fn fixed_chunking_is_refused_by_default_and_accepted_when_enabled() {
+    let (_temp, source, root) = sample_tree("verify-fixed-default");
+    let record_bytes = kept(&source, Stored::Record, root.as_hash());
+    let mut bundle = Vec::new();
+    export(&source, &root, &mut bundle).unwrap();
+
+    // Default verify, Intake, fetch, import, and Remote::open refuse fixed-<n>,
+    // and never store the refused record.
+    assert!(matches!(
+        verify(&source, &root),
+        Err(Error::InvalidData { .. })
+    ));
+    let dest = MemoryStore::new();
+    assert!(matches!(
+        Intake::new(&dest, root).unwrap().accept(&record_bytes),
+        Err(Error::InvalidData { .. })
+    ));
+    assert!(
+        contents(&dest).is_empty(),
+        "refused record must not be kept"
+    );
+    assert!(matches!(
+        fetch(&dest, &root, &mut TestPeer::new(&source)),
+        Err(Error::InvalidData { .. })
+    ));
+    assert!(contents(&dest).is_empty());
+    assert!(matches!(
+        import(&dest, &root, &mut bundle.as_slice()),
+        Err(Error::InvalidData { .. })
+    ));
+    assert!(contents(&dest).is_empty());
+    assert!(matches!(
+        Remote::open(&mut TestPeer::new(&source), &root),
+        Err(Error::InvalidData { .. })
+    ));
+
+    // Opting in accepts the tree across every entry point.
+    let allow = IntakeOptions::new().allow_fixed_chunking(true);
+    let mut remote_peer = TestPeer::new(&source);
+    let remote = Remote::open_with(&mut remote_peer, &root, allow).unwrap();
+    assert_eq!(remote.record().chunking(), small_chunks());
+    fetch_with(&dest, &root, &mut TestPeer::new(&source), allow).unwrap();
+    verify_with(&dest, &root, fixed_verify_options()).unwrap();
+    let imported = MemoryStore::new();
+    import_with(&imported, &root, &mut bundle.as_slice(), allow).unwrap();
+    assert_eq!(contents(&imported), contents(&source));
 }

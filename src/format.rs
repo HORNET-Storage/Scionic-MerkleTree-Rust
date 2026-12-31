@@ -1,7 +1,7 @@
 //! The things a tree is made of, and their exact bytes.
 //!
-//! * A **chunk** is a range of a file's bytes. Its hash is the SHA-256 of those
-//!   bytes, and nothing else.
+//! * A **chunk** is a range of a file's bytes. Its hash is the tree's hash
+//!   algorithm applied to those bytes, and nothing else.
 //! * A **file** is the list of its chunks, in the file's order.
 //! * A **folder** is the list of its entries, sorted by name. An entry holds a
 //!   name, and the file or folder under it.
@@ -16,10 +16,12 @@
 //! is made and when it is read from bytes, and reading is strict: bytes that
 //! could be written in two ways are read in one way only.
 
-use crate::fastcdc::{FASTCDC_MAX_SIZE, FASTCDC_MIN_SIZE};
+use crate::fastcdc::{
+    FASTCDC_256K_MAX_SIZE, FASTCDC_256K_MIN_SIZE, FASTCDC_MAX_SIZE, FASTCDC_MIN_SIZE,
+};
 use crate::hash::{Hash, HashAlg, Root, MAX_DIGEST_BYTES};
 use crate::tree::{
-    check_branch, check_lookup, empty_list, top_of, Carried, Leaf, ListKind, ListTree, Node,
+    check_branch, check_lookup, empty_list, top_over, Carried, Forks, Leaf, Leaves, ListKind, Node,
     MAX_LIST_ITEMS,
 };
 use crate::{Error, Result};
@@ -59,8 +61,14 @@ pub const MAX_ENTRY_BYTES: usize = HashAlg::Sha3_512.max_entry_bytes();
 pub const CHUNKING_KEY: &str = "chunking";
 /// The extra value of a record that says when the tree was built.
 pub const TIMESTAMP_KEY: &str = "timestamp";
-/// How a tree says that its files were chunked by content.
+/// Extra-data key prefix reserved for future specification keys.
+pub const RESERVED_EXTRA_PREFIX: &str = "scionic.";
+/// How a tree says that its files were chunked by content with the standard
+/// default profile (512 KiB min, 2 MiB target, 8 MiB max).
 pub const CHUNKING_FASTCDC_V1: &str = "fastcdc-v1";
+/// How a tree says that its files were chunked with the smaller backup profile
+/// for poor or constrained connections (64 KiB min, 256 KiB target, 2 MiB max).
+pub const CHUNKING_FASTCDC_256K_V1: &str = "fastcdc-256k-v1";
 const CHUNKING_FIXED_PREFIX: &str = "fixed-";
 
 const FILE_LEAF_MARK: u8 = 0x00;
@@ -251,6 +259,11 @@ impl ExtraData {
         if name.is_empty() || name.len() > MAX_EXTRA_NAME_BYTES {
             return Err(invalid("the name of an extra value is not 1 to 64 bytes"));
         }
+        if name.starts_with(RESERVED_EXTRA_PREFIX) {
+            return Err(invalid(
+                "extra data names starting with \"scionic.\" are reserved",
+            ));
+        }
         if value.len() > MAX_EXTRA_VALUE_BYTES {
             return Err(invalid("an extra value is longer than 1,024 bytes"));
         }
@@ -302,6 +315,13 @@ impl ExtraData {
             .iter()
             .map(|(name, value)| 4 + name.len() + value.len())
             .sum::<usize>()
+    }
+
+    /// Approximate in-memory footprint including map and buffer overhead.
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        (self.values.len() as u64)
+            .saturating_mul(128)
+            .saturating_add(self.encoded_len() as u64)
     }
 
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
@@ -494,13 +514,46 @@ impl Entry {
 
     /// The entry's leaf in its folder's tree.
     pub fn leaf(&self) -> Node {
-        let mut bytes = Vec::with_capacity(1 + self.encoded_len());
+        self.leaf_in(&mut Vec::with_capacity(1 + self.encoded_len()))
+    }
+
+    /// As [`Entry::leaf`], with `bytes` as the room to write the entry in.
+    fn leaf_in(&self, bytes: &mut Vec<u8>) -> Node {
+        bytes.clear();
         bytes.push(FOLDER_LEAF_MARK);
-        self.encode_into(&mut bytes);
+        self.encode_into(bytes);
         Node {
-            hash: Hash::of(self.target.hash.alg(), &bytes),
+            hash: Hash::of(self.target.hash.alg(), bytes),
             size: self.target.size,
         }
+    }
+}
+
+impl Leaves for [ChunkRef] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn node(&self, index: usize, _: &mut Vec<u8>) -> Node {
+        self[index].leaf()
+    }
+
+    fn name(&self, _: usize) -> &[u8] {
+        &[]
+    }
+}
+
+impl Leaves for [Entry] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn node(&self, index: usize, room: &mut Vec<u8>) -> Node {
+        self[index].leaf_in(room)
+    }
+
+    fn name(&self, index: usize) -> &[u8] {
+        self[index].name.as_bytes()
     }
 }
 
@@ -548,12 +601,32 @@ fn confirm(target: &Target, count: u64, top: Node) -> Result<()> {
 }
 
 /// How a tree's files are split into chunks.
+///
+/// [`Chunking::FastCdcV1`] (512 KiB min, 2 MiB target, 8 MiB max) is the
+/// standard default and should be used for normal trees to maximize chunk
+/// deduplication across the network. [`Chunking::FastCdc256kV1`] (64 KiB min,
+/// 256 KiB target, 2 MiB max) is a backup profile solely for poor or
+/// constrained connections where 8 MiB chunks risk delay or timeout — much as
+/// [`HashAlg::Sha3_512`] is a post-quantum backup to default
+/// [`HashAlg::Sha256`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Chunking {
-    /// By content: chunks of more than 512 KiB, about 2 MiB on average, and
-    /// 8 MiB at most. Only a file's last chunk may be smaller.
+    /// Standard default content-defined chunking (`fastcdc-v1`): chunks of
+    /// more than 512 KiB, about 2 MiB on average, and 8 MiB at most. Only a
+    /// file's last chunk may be smaller. Use this by default for maximum
+    /// deduplication across the network.
     FastCdcV1,
+    /// Backup content-defined chunking for poor or constrained connections
+    /// (`fastcdc-256k-v1`): chunks of more than 64 KiB, about 256 KiB on
+    /// average, and 2 MiB at most. Only a file's last chunk may be smaller.
+    ///
+    /// Prefer [`Chunking::FastCdcV1`] unless smaller chunks are explicitly
+    /// needed for poor-bandwidth transport: trees built with this profile do
+    /// not share chunk hashes with trees built with `fastcdc-v1`.
+    FastCdc256kV1,
     /// Every chunk but a file's last holds exactly this many bytes. For tests.
+    #[non_exhaustive]
     Fixed(NonZeroU32),
 }
 
@@ -566,10 +639,43 @@ impl Chunking {
             .ok_or_else(|| invalid("a fixed chunk size is not 1 byte to 8 MiB"))
     }
 
-    /// How a record says this: `fastcdc-v1`, or `fixed-` and the size.
+    /// Whether this chunking mode is one of the production content-defined
+    /// profiles (`fastcdc-v1` or `fastcdc-256k-v1`).
+    pub const fn is_content_defined(self) -> bool {
+        matches!(self, Self::FastCdcV1 | Self::FastCdc256kV1)
+    }
+
+    /// The maximum chunk byte length allowed by this chunking mode.
+    pub const fn max_chunk_bytes(self) -> usize {
+        match self {
+            Self::FastCdcV1 => FASTCDC_MAX_SIZE,
+            Self::FastCdc256kV1 => FASTCDC_256K_MAX_SIZE,
+            Self::Fixed(size) => size.get() as usize,
+        }
+    }
+
+    /// The fixed chunk size when every chunk has one size.
+    pub const fn fixed_size(self) -> Option<u32> {
+        match self {
+            Self::FastCdcV1 | Self::FastCdc256kV1 => None,
+            Self::Fixed(size) => Some(size.get()),
+        }
+    }
+
+    pub(crate) fn check(self) -> Result<()> {
+        match self {
+            Self::FastCdcV1 | Self::FastCdc256kV1 => Ok(()),
+            Self::Fixed(size) if size.get() as usize <= MAX_CHUNK_BYTES => Ok(()),
+            Self::Fixed(_) => Err(invalid("a fixed chunk size is not 1 byte to 8 MiB")),
+        }
+    }
+
+    /// How a record says this: `fastcdc-v1`, `fastcdc-256k-v1`, or `fixed-`
+    /// and the size.
     pub fn tag(self) -> String {
         match self {
             Self::FastCdcV1 => CHUNKING_FASTCDC_V1.to_owned(),
+            Self::FastCdc256kV1 => CHUNKING_FASTCDC_256K_V1.to_owned(),
             Self::Fixed(size) => format!("{CHUNKING_FIXED_PREFIX}{size}"),
         }
     }
@@ -580,6 +686,9 @@ impl Chunking {
         let unknown = || invalid("a record names a way of chunking that is not known");
         if tag == CHUNKING_FASTCDC_V1.as_bytes() {
             return Ok(Self::FastCdcV1);
+        }
+        if tag == CHUNKING_FASTCDC_256K_V1.as_bytes() {
+            return Ok(Self::FastCdc256kV1);
         }
         let digits = tag
             .strip_prefix(CHUNKING_FIXED_PREFIX.as_bytes())
@@ -604,6 +713,10 @@ impl Chunking {
         let fits = match self {
             Self::FastCdcV1 => {
                 (1..=FASTCDC_MAX_SIZE).contains(&length) && (is_last || length > FASTCDC_MIN_SIZE)
+            }
+            Self::FastCdc256kV1 => {
+                (1..=FASTCDC_256K_MAX_SIZE).contains(&length)
+                    && (is_last || length > FASTCDC_256K_MIN_SIZE)
             }
             Self::Fixed(size) => {
                 let size = size.get() as usize;
@@ -632,6 +745,10 @@ impl Chunking {
             Self::FastCdcV1 => (
                 size.div_ceil(FASTCDC_MAX_SIZE as u64),
                 (size - 1) / (FASTCDC_MIN_SIZE as u64 + 1) + 1,
+            ),
+            Self::FastCdc256kV1 => (
+                size.div_ceil(FASTCDC_256K_MAX_SIZE as u64),
+                (size - 1) / (FASTCDC_256K_MIN_SIZE as u64 + 1) + 1,
             ),
             Self::Fixed(chunk) => {
                 let count = size.div_ceil(u64::from(chunk.get()));
@@ -666,18 +783,13 @@ impl FileList {
     /// The file with these chunks, in this order, hashed with `alg`. A chunk
     /// that occurs twice is listed twice. No chunks at all is the empty file.
     pub fn new(alg: HashAlg, items: Vec<ChunkRef>) -> Result<Self> {
-        let mut leaves = Vec::with_capacity(items.len());
         for item in &items {
             if item.hash.alg() != alg {
                 return Err(invalid("a chunk uses another hash algorithm than its file"));
             }
             item.check()?;
-            leaves.push(Leaf {
-                node: item.leaf(),
-                name: &[],
-            });
         }
-        let top = top_of(alg, ListKind::File, &leaves)?;
+        let top = top_over(alg, ListKind::File, &items[..])?;
         Ok(Self {
             alg,
             hash: file_hash(items.len() as u64, top.size, &top.hash),
@@ -689,7 +801,7 @@ impl FileList {
     /// Reads the items of a whole list: `alg.list_item_bytes()` bytes for each chunk.
     fn items_of(alg: HashAlg, bytes: &[u8]) -> Result<Vec<ChunkRef>> {
         let item_bytes = alg.list_item_bytes();
-        if bytes.len() % item_bytes != 0 {
+        if !bytes.len().is_multiple_of(item_bytes) {
             return Err(invalid("a file's list is not a whole number of items"));
         }
         let mut reader = Reader::new(bytes, "a file's list");
@@ -761,25 +873,19 @@ impl FileList {
         Ok(())
     }
 
-    fn leaves(&self) -> Vec<Leaf<'static>> {
-        self.items
-            .iter()
-            .map(|item| Leaf {
-                node: item.leaf(),
-                name: &[],
-            })
-            .collect()
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        (self.items.len() as u64).saturating_mul(std::mem::size_of::<ChunkRef>() as u64)
     }
 
     /// Shows chunks `start` up to, not including, `end`. This hashes the
     /// whole list each time: keep an [`OpenFile`] to show many parts.
     pub fn open(&self, start: u64, end: u64) -> Result<FileBranch> {
-        let tree = ListTree::build(self.alg, ListKind::File, &self.leaves())?;
+        let tree = Forks::build(self.alg, ListKind::File, &self.items[..])?;
         self.open_with(&tree, start, end)
     }
 
-    fn open_with(&self, tree: &ListTree, start: u64, end: u64) -> Result<FileBranch> {
-        let carried = tree.open(start, end)?;
+    fn open_with(&self, tree: &Forks, start: u64, end: u64) -> Result<FileBranch> {
+        let carried = tree.open(&self.items[..], start, end)?;
         Ok(FileBranch {
             alg: self.alg,
             count: self.count(),
@@ -795,7 +901,7 @@ impl FileList {
 #[derive(Clone, Debug)]
 pub struct OpenFile {
     list: Arc<FileList>,
-    tree: ListTree,
+    tree: Forks,
     /// Where each chunk starts, and after the last one the file's size.
     starts: Vec<u64>,
 }
@@ -807,7 +913,7 @@ impl OpenFile {
 
     /// As [`OpenFile::new`], for a list that others hold too.
     pub fn shared(list: Arc<FileList>) -> Result<Self> {
-        let tree = ListTree::build(list.alg, ListKind::File, &list.leaves())?;
+        let tree = Forks::build(list.alg, ListKind::File, &list.items[..])?;
         Ok(Self::with_tree(list, tree))
     }
 
@@ -815,15 +921,8 @@ impl OpenFile {
     /// The list is hashed once for both.
     pub fn decode(alg: HashAlg, bytes: &[u8]) -> Result<Self> {
         let items = FileList::items_of(alg, bytes)?;
-        let leaves: Vec<Leaf<'static>> = items
-            .iter()
-            .map(|item| Leaf {
-                node: item.leaf(),
-                name: &[],
-            })
-            .collect();
-        let tree = ListTree::build(alg, ListKind::File, &leaves)?;
-        let top = tree.top()?;
+        let tree = Forks::build(alg, ListKind::File, &items[..])?;
+        let top = tree.top(&items[..])?;
         let list = FileList {
             alg,
             hash: file_hash(items.len() as u64, top.size, &top.hash),
@@ -838,7 +937,14 @@ impl OpenFile {
         self.list.alg
     }
 
-    fn with_tree(list: Arc<FileList>, tree: ListTree) -> Self {
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        self.list
+            .estimated_bytes()
+            .saturating_add(self.tree.estimated_bytes())
+            .saturating_add((self.starts.len() as u64).saturating_mul(8))
+    }
+
+    fn with_tree(list: Arc<FileList>, tree: Forks) -> Self {
         let mut starts = Vec::with_capacity(list.items.len() + 1);
         let mut at = 0_u64;
         for item in &list.items {
@@ -1050,14 +1156,7 @@ impl FolderList {
                 ));
             }
         }
-        let leaves: Vec<Leaf<'_>> = entries
-            .iter()
-            .map(|entry| Leaf {
-                node: entry.leaf(),
-                name: entry.name.as_bytes(),
-            })
-            .collect();
-        let top = top_of(alg, ListKind::Folder, &leaves)?;
+        let top = top_over(alg, ListKind::Folder, &entries[..])?;
         let encoded_len = entries.iter().map(|entry| entry.encoded_len() as u64).sum();
         Ok(Self {
             alg,
@@ -1150,32 +1249,30 @@ impl FolderList {
         Some(not_after.saturating_sub(1) as u64)
     }
 
-    fn leaves(&self) -> Vec<Leaf<'_>> {
-        self.entries
-            .iter()
-            .map(|entry| Leaf {
-                node: entry.leaf(),
-                name: entry.name.as_bytes(),
-            })
-            .collect()
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        self.entries.iter().fold(0_u64, |sum, entry| {
+            sum.saturating_add(std::mem::size_of::<Entry>() as u64)
+                .saturating_add(entry.name.len() as u64)
+                .saturating_add(entry.extra.estimated_bytes())
+        })
     }
 
     /// Shows entries `start` up to, not including, `end`. This hashes the
     /// whole list each time: keep an [`OpenFolder`] to show many parts.
     pub fn open(&self, start: u64, end: u64) -> Result<FolderBranch> {
-        let tree = ListTree::build(self.alg, ListKind::Folder, &self.leaves())?;
+        let tree = Forks::build(self.alg, ListKind::Folder, &self.entries[..])?;
         self.open_with(&tree, start, end)
     }
 
     /// Shows the entry at the one place where `name` can be. It answers
     /// whether the folder has the name, whichever way the answer falls.
     pub fn open_name(&self, name: &str) -> Result<FolderBranch> {
-        let tree = ListTree::build(self.alg, ListKind::Folder, &self.leaves())?;
+        let tree = Forks::build(self.alg, ListKind::Folder, &self.entries[..])?;
         self.open_name_with(&tree, name)
     }
 
-    fn open_with(&self, tree: &ListTree, start: u64, end: u64) -> Result<FolderBranch> {
-        let carried = tree.open(start, end)?;
+    fn open_with(&self, tree: &Forks, start: u64, end: u64) -> Result<FolderBranch> {
+        let carried = tree.open(&self.entries[..], start, end)?;
         Ok(FolderBranch {
             alg: self.alg,
             count: self.count(),
@@ -1185,7 +1282,7 @@ impl FolderList {
         })
     }
 
-    fn open_name_with(&self, tree: &ListTree, name: &str) -> Result<FolderBranch> {
+    fn open_name_with(&self, tree: &Forks, name: &str) -> Result<FolderBranch> {
         check_name(name)?;
         match self.place_of(name) {
             Some(place) => self.open_with(tree, place, place + 1),
@@ -1198,12 +1295,12 @@ impl FolderList {
 #[derive(Clone, Debug)]
 pub struct OpenFolder {
     list: FolderList,
-    tree: ListTree,
+    tree: Forks,
 }
 
 impl OpenFolder {
     pub fn new(list: FolderList) -> Result<Self> {
-        let tree = ListTree::build(list.alg, ListKind::Folder, &list.leaves())?;
+        let tree = Forks::build(list.alg, ListKind::Folder, &list.entries[..])?;
         Ok(Self { list, tree })
     }
 
@@ -1211,16 +1308,8 @@ impl OpenFolder {
     /// The list is hashed once for both.
     pub fn decode(alg: HashAlg, bytes: &[u8]) -> Result<Self> {
         let entries = FolderList::entries_of(alg, bytes)?;
-        let leaves: Vec<Leaf<'_>> = entries
-            .iter()
-            .map(|entry| Leaf {
-                node: entry.leaf(),
-                name: entry.name.as_bytes(),
-            })
-            .collect();
-        let tree = ListTree::build(alg, ListKind::Folder, &leaves)?;
-        let top = tree.top()?;
-        drop(leaves);
+        let tree = Forks::build(alg, ListKind::Folder, &entries[..])?;
+        let top = tree.top(&entries[..])?;
         let encoded_len = entries.iter().map(|entry| entry.encoded_len() as u64).sum();
         let list = FolderList {
             alg,
@@ -1230,6 +1319,12 @@ impl OpenFolder {
             entries,
         };
         Ok(Self { list, tree })
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        self.list
+            .estimated_bytes()
+            .saturating_add(self.tree.estimated_bytes())
     }
 
     /// The hash algorithm used by this folder.
@@ -1295,7 +1390,13 @@ impl FolderBranch {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let entries: usize = self.entries.iter().map(Entry::encoded_len).sum();
+        let carried: usize = self
+            .carried
+            .iter()
+            .map(|carried| self.alg.digest_len() + 10 + carried.first_name.len())
+            .sum();
+        let mut out = Vec::with_capacity(1 + 8 + 8 + 4 + entries + 2 + carried);
         out.push(self.alg.code());
         out.extend_from_slice(&self.count.to_be_bytes());
         out.extend_from_slice(&self.start.to_be_bytes());
@@ -1463,6 +1564,7 @@ impl Record {
         chunking: Chunking,
         mut extra: ExtraData,
     ) -> Result<Self> {
+        chunking.check()?;
         extra.remove(CHUNKING_KEY);
         extra.insert(CHUNKING_KEY, chunking.tag())?;
         check_totals(&top, &totals)?;
@@ -1563,7 +1665,7 @@ fn check_totals(top: &Target, totals: &Totals) -> Result<()> {
             .chunks
             .checked_mul(item_bytes)
             .is_some_and(|least| totals.list_bytes >= least)
-        && (top.kind == Kind::Folder || totals.list_bytes % item_bytes == 0);
+        && (top.kind == Kind::Folder || totals.list_bytes.is_multiple_of(item_bytes));
     if fits {
         Ok(())
     } else {
@@ -2150,9 +2252,11 @@ mod tests {
     #[test]
     fn a_way_of_chunking_has_one_spelling_and_holds_chunks_to_its_lengths() {
         assert_eq!(Chunking::FastCdcV1.tag(), "fastcdc-v1");
+        assert_eq!(Chunking::FastCdc256kV1.tag(), "fastcdc-256k-v1");
         assert_eq!(Chunking::fixed(16).unwrap().tag(), "fixed-16");
         for chunking in [
             Chunking::FastCdcV1,
+            Chunking::FastCdc256kV1,
             Chunking::fixed(1).unwrap(),
             Chunking::fixed(16).unwrap(),
             Chunking::fixed(MAX_CHUNK_BYTES as u32).unwrap(),
@@ -2165,8 +2269,11 @@ mod tests {
         for tag in [
             "",
             "fastcdc-v2",
+            "fastcdc-256k-v2",
             "FASTCDC-V1",
+            "FASTCDC-256K-V1",
             "fastcdc-v1 ",
+            "fastcdc-256k-v1 ",
             "fixed-",
             "fixed-0",
             "fixed-016",
@@ -2180,20 +2287,30 @@ mod tests {
             assert!(Chunking::from_tag(tag.as_bytes()).is_err(), "{tag:?}");
         }
 
-        let content = Chunking::FastCdcV1;
-        let min = FASTCDC_MIN_SIZE as u32;
-        let max = FASTCDC_MAX_SIZE as u32;
-        assert!(content.check_length(min + 1, false).is_ok());
-        assert!(content.check_length(max, false).is_ok());
-        assert!(
-            content.check_length(min, false).is_err(),
-            "the chunker never stops there"
-        );
-        assert!(content.check_length(1, false).is_err());
-        assert!(content.check_length(1, true).is_ok());
-        assert!(content.check_length(max, true).is_ok());
-        assert!(content.check_length(max + 1, true).is_err());
-        assert!(content.check_length(0, true).is_err());
+        for (content, min, max) in [
+            (
+                Chunking::FastCdcV1,
+                FASTCDC_MIN_SIZE as u32,
+                FASTCDC_MAX_SIZE as u32,
+            ),
+            (
+                Chunking::FastCdc256kV1,
+                FASTCDC_256K_MIN_SIZE as u32,
+                FASTCDC_256K_MAX_SIZE as u32,
+            ),
+        ] {
+            assert!(content.check_length(min + 1, false).is_ok());
+            assert!(content.check_length(max, false).is_ok());
+            assert!(
+                content.check_length(min, false).is_err(),
+                "the chunker never stops there"
+            );
+            assert!(content.check_length(1, false).is_err());
+            assert!(content.check_length(1, true).is_ok());
+            assert!(content.check_length(max, true).is_ok());
+            assert!(content.check_length(max + 1, true).is_err());
+            assert!(content.check_length(0, true).is_err());
+        }
 
         let fixed = Chunking::fixed(16).unwrap();
         assert!(fixed.check_length(16, false).is_ok());
@@ -2517,5 +2634,49 @@ mod tests {
             carrying.extend_from_slice(&[0, 1, b'a']);
             assert!(FolderBranch::decode(&carrying).is_err());
         }
+    }
+
+    #[test]
+    fn reserved_scionic_prefix_is_refused_by_builders_and_accepted_by_readers() {
+        let mut extra = ExtraData::new();
+        assert!(extra.insert("scionic.future", "1").is_err());
+        assert!(extra.insert("scionic.", "").is_err());
+        assert!(extra.insert("scionic", "ok").is_ok());
+
+        // Decoding bytes carrying an unknown `scionic.*` key succeeds.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1_u16.to_be_bytes());
+        let name = b"scionic.future";
+        raw.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        raw.extend_from_slice(name);
+        raw.extend_from_slice(&1_u16.to_be_bytes());
+        raw.push(b'1');
+        let mut reader = Reader::new(&raw, "extra data");
+        let decoded = ExtraData::decode(&mut reader).unwrap();
+        reader.finish().unwrap();
+        assert_eq!(decoded.text("scionic.future"), Some("1"));
+    }
+
+    #[test]
+    fn chunking_helpers_match_specification() {
+        assert_eq!(Chunking::FastCdcV1.fixed_size(), None);
+        assert_eq!(Chunking::FastCdc256kV1.fixed_size(), None);
+        assert_eq!(Chunking::fixed(16).unwrap().fixed_size(), Some(16));
+        assert!(Chunking::FastCdcV1.is_content_defined());
+        assert!(Chunking::FastCdc256kV1.is_content_defined());
+        assert!(!Chunking::fixed(16).unwrap().is_content_defined());
+        assert_eq!(Chunking::FastCdcV1.max_chunk_bytes(), FASTCDC_MAX_SIZE);
+        assert_eq!(
+            Chunking::FastCdc256kV1.max_chunk_bytes(),
+            FASTCDC_256K_MAX_SIZE
+        );
+        assert_eq!(Chunking::fixed(16).unwrap().max_chunk_bytes(), 16);
+        let step_256k = FASTCDC_256K_MIN_SIZE as u64 + 1;
+        let max_256k = FASTCDC_256K_MAX_SIZE as u64;
+        assert_eq!(Chunking::FastCdc256kV1.count_bounds(0), (0, 0));
+        assert_eq!(Chunking::FastCdc256kV1.count_bounds(step_256k), (1, 1));
+        assert_eq!(Chunking::FastCdc256kV1.count_bounds(step_256k + 1), (1, 2));
+        assert_eq!(Chunking::FastCdc256kV1.count_bounds(max_256k), (1, 32));
+        assert_eq!(Chunking::FastCdc256kV1.count_bounds(max_256k + 1), (2, 32));
     }
 }

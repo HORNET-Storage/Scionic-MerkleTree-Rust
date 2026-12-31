@@ -195,6 +195,9 @@ fn tree(
     let mut at = 8;
     while at < bundle.len() {
         let length = u32::from_be_bytes(bundle[at..at + 4].try_into().unwrap()) as usize;
+        if length == 0 {
+            break;
+        }
         let frame = &bundle[at + 4..at + 4 + length];
         at += 4 + length;
         let (kind, hash, size) = match frame[0] {
@@ -281,15 +284,79 @@ fn at(tree: &Tree, path: &str) -> Target {
         .target()
 }
 
-fn answer(tree: &Tree, request: &Request) -> Vec<Vec<u8>> {
+fn answer_raw(tree: &Tree, request: &[u8]) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     Responder::new(&tree.store)
-        .answer(&request.encode(), &mut |frame| {
+        .answer(request, &mut |frame| {
             frames.push(frame.to_vec());
             Ok(())
         })
         .unwrap();
     frames
+}
+
+fn answer(tree: &Tree, request: &Request) -> Vec<Vec<u8>> {
+    answer_raw(tree, &request.encode())
+}
+
+fn bech32_polymod_step(chk: u32, value: u8) -> u32 {
+    const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+    let top = chk >> 25;
+    let mut chk = ((chk & 0x01ff_ffff) << 5) ^ u32::from(value);
+    for (i, &g) in GEN.iter().enumerate() {
+        if (top >> i) & 1 != 0 {
+            chk ^= g;
+        }
+    }
+    chk
+}
+
+fn bech32_encode_groups(hrp: &str, groups: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    let mut chk = 1_u32;
+    for b in hrp.bytes() {
+        chk = bech32_polymod_step(chk, b >> 5);
+    }
+    chk = bech32_polymod_step(chk, 0);
+    for b in hrp.bytes() {
+        chk = bech32_polymod_step(chk, b & 0x1f);
+    }
+    let mut out = String::with_capacity(hrp.len() + 1 + groups.len() + 6);
+    out.push_str(hrp);
+    out.push('1');
+    for &g in groups {
+        chk = bech32_polymod_step(chk, g);
+        out.push(ALPHABET[usize::from(g)] as char);
+    }
+    for _ in 0..6 {
+        chk = bech32_polymod_step(chk, 0);
+    }
+    let polymod = chk ^ 1;
+    for i in 0..6 {
+        out.push(ALPHABET[((polymod >> (5 * (5 - i))) & 0x1f) as usize] as char);
+    }
+    out
+}
+
+fn to_five_bit_groups(bytes: &[u8]) -> Vec<u8> {
+    let mut groups = Vec::with_capacity((bytes.len() * 8).div_ceil(5));
+    let (mut acc, mut bits) = (0_u32, 0_u32);
+    for &byte in bytes {
+        acc = (acc << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            groups.push(((acc >> bits) & 0x1f) as u8);
+        }
+    }
+    if bits > 0 {
+        groups.push(((acc << (5 - bits)) & 0x1f) as u8);
+    }
+    groups
+}
+
+fn bech32_encode(hrp: &str, bytes: &[u8]) -> String {
+    bech32_encode_groups(hrp, &to_five_bit_groups(bytes))
 }
 
 fn extra_raw(values: &[(&[u8], &[u8])]) -> Vec<u8> {
@@ -549,6 +616,26 @@ fn manifest() -> Json {
             vec![],
             top_file(vec![part("scionic-fastcdc-v1:corpus:random_3mib", 3 << 20)]),
         ),
+        (
+            "chunked-by-content-256k",
+            HashAlg::Sha256,
+            "fastcdc-256k-v1",
+            vec![],
+            top_file(vec![part(
+                "scionic-fastcdc-256k-v1:corpus:random_2mib",
+                2 << 20,
+            )]),
+        ),
+        (
+            "chunked-by-content-256k-sha3-512",
+            HashAlg::Sha3_512,
+            "fastcdc-256k-v1",
+            vec![],
+            top_file(vec![part(
+                "scionic-fastcdc-256k-v1:corpus:random_2mib",
+                2 << 20,
+            )]),
+        ),
     ] {
         let (described, tree) = tree(name, alg, chunking, &extra, top);
         trees.push(described);
@@ -568,6 +655,11 @@ fn manifest() -> Json {
     let model_sha3 = at(sample_sha3, "weights/model.bin");
     let shard_b_sha3 = at(sample_sha3, "weights/shards/b.bin");
     let model_list_sha3 = file_of(&sample_sha3.store, &model_sha3).unwrap();
+    let top_list_sha3 = folder_of(&sample_sha3.store, &top_sha3).unwrap();
+    let readme_chunk_sha3 = file_of(&sample_sha3.store, &at(sample_sha3, "readme.txt"))
+        .unwrap()
+        .items()[0]
+        .hash;
 
     // Parts of the sample folders, as they are shown.
     let mut branches = Vec::new();
@@ -769,10 +861,46 @@ fn manifest() -> Json {
         (
             "folder-sha3-512",
             sample_sha3,
+            "two entries of sha3-512 weights, from the second",
+            Request::FolderBranch {
+                folder: weights_sha3.hash,
+                start: 1,
+                count: 2,
+            },
+        ),
+        (
+            "folder-sha3-512",
+            sample_sha3,
             "one name of the sha3-512 top folder",
             Request::FolderName {
                 folder: top_sha3.hash,
                 name: "readme.txt".to_owned(),
+            },
+        ),
+        (
+            "folder-sha3-512",
+            sample_sha3,
+            "a sha3-512 file's list",
+            Request::File(shard_b_sha3.hash),
+        ),
+        (
+            "folder-sha3-512",
+            sample_sha3,
+            "four items of a sha3-512 file's list, from the fourth",
+            Request::FileBranch {
+                file: model_sha3.hash,
+                start: 3,
+                count: 4,
+            },
+        ),
+        (
+            "folder-sha3-512",
+            sample_sha3,
+            "the branch that holds 40 bytes of a sha3-512 file, from byte 100",
+            Request::FileBytes {
+                file: model_sha3.hash,
+                offset: 100,
+                length: 40,
             },
         ),
         (
@@ -784,6 +912,18 @@ fn manifest() -> Json {
                 start: 0,
                 count: 10,
             },
+        ),
+        (
+            "folder-sha3-512",
+            sample_sha3,
+            "one sha3-512 chunk",
+            Request::Chunk(readme_chunk_sha3),
+        ),
+        (
+            "folder-sha3-512",
+            sample_sha3,
+            "which chunks of a sha3-512 file are held",
+            Request::Have(model_sha3.hash),
         ),
     ];
     let mut answers = Vec::new();
@@ -799,6 +939,18 @@ fn manifest() -> Json {
             ),
         ]));
     }
+    let unknown_tag_request = [0x3a_u8, 0x01, 0x02];
+    let unknown_tag_frames = answer_raw(sample, &unknown_tag_request);
+    assert_eq!(unknown_tag_frames, vec![vec![0x27, 3]]);
+    answers.push(object(vec![
+        ("tree", text("folder")),
+        ("what", text("an unknown request tag is not supported")),
+        ("request", hex(&unknown_tag_request)),
+        (
+            "frames",
+            Json::Array(unknown_tag_frames.iter().map(|frame| hex(frame)).collect()),
+        ),
+    ]));
     // The same on a connection: the first, the eighth and the eleventh.
     let mut sent = Vec::new();
     for place in [0, 7, 10] {
@@ -888,6 +1040,22 @@ fn manifest() -> Json {
             2,
             &top,
             [right[0], right[1], right[0] * 36 - 1],
+            &chunking,
+        ),
+    );
+    let record_sha3 = record_of(&sample_sha3.store, &sample_sha3.root).unwrap();
+    let totals_sha3 = record_sha3.totals();
+    refused.record(
+        "fewer list bytes than 68 a chunk for sha3-512",
+        &record_raw(
+            HashAlg::Sha3_512.code(),
+            2,
+            &top_sha3,
+            [
+                totals_sha3.chunks,
+                totals_sha3.chunk_bytes,
+                totals_sha3.chunks * 68 - 1,
+            ],
             &chunking,
         ),
     );
@@ -988,6 +1156,22 @@ fn manifest() -> Json {
         ]
         .concat(),
     );
+    refused.file_list_chunking(
+        "a chunk that is not the last and holds exactly 64 KiB in fastcdc-256k-v1",
+        HashAlg::Sha256,
+        "fastcdc-256k-v1",
+        &[
+            item(HashAlg::Sha256, "a", 64 << 10),
+            item(HashAlg::Sha256, "b", 1),
+        ]
+        .concat(),
+    );
+    refused.file_list_chunking(
+        "a chunk longer than 2 MiB in fastcdc-256k-v1",
+        HashAlg::Sha256,
+        "fastcdc-256k-v1",
+        &item(HashAlg::Sha256, "a", (2 << 20) + 1),
+    );
 
     let some = Hash::of(HashAlg::Sha256, b"some file");
     let entries = |names: &[&[u8]]| -> Vec<u8> {
@@ -1087,6 +1271,12 @@ fn manifest() -> Json {
         &model_sha3,
         &branch,
     );
+    let branch_sha3 = model_list_sha3.open(6, 9).unwrap().encode();
+    refused.file_branch(
+        "a sha3-512 file branch held against a sha2-256 file",
+        &model,
+        &branch_sha3,
+    );
 
     let shown = top_list.open(2, 3).unwrap().encode();
     FolderBranch::decode(&shown).unwrap().check(&top).unwrap();
@@ -1109,6 +1299,21 @@ fn manifest() -> Json {
         &weights_sha3,
         &shown,
     );
+    let shown_sha3 = top_list_sha3.open(2, 3).unwrap().encode();
+    refused.folder_branch(
+        "a sha3-512 folder branch held against a sha2-256 folder",
+        &weights,
+        &shown_sha3,
+    );
+    // A folder branch showing two entries with the same name.
+    let mut dup_branch = vec![HashAlg::Sha256.code()];
+    dup_branch.extend_from_slice(&2_u64.to_be_bytes());
+    dup_branch.extend_from_slice(&0_u64.to_be_bytes());
+    dup_branch.extend_from_slice(&2_u32.to_be_bytes());
+    dup_branch.extend_from_slice(&entry_raw(1, 1, &some, b"a"));
+    dup_branch.extend_from_slice(&entry_raw(1, 1, &some, b"a"));
+    dup_branch.extend_from_slice(&0_u16.to_be_bytes());
+    refused.folder_branch("a folder branch showing one name twice", &top, &dup_branch);
     let mut empty_branch = vec![0; 23];
     empty_branch[0] = HashAlg::Sha256.code();
     refused.folder_branch(
@@ -1203,19 +1408,34 @@ fn manifest() -> Json {
     );
     refused.frame("a refusal that says nothing", &[0x27]);
     refused.frame("a refusal for no reason that there is", &[0x27, 0]);
-    refused.frame("a refusal for a reason that there is not", &[0x27, 3]);
+    refused.frame("a refusal for a reason that there is not", &[0x27, 4]);
     refused.frame("a chunk of no bytes", &[0x25]);
 
     let spelled = sample.root.to_text();
     let spelled_sha3 = sample_sha3.root.to_text();
+    let flip_checksum = |text: &str| {
+        let mut raw = text.as_bytes().to_vec();
+        let last = raw.last_mut().unwrap();
+        *last = if *last == b'q' { b'p' } else { b'q' };
+        String::from_utf8(raw).unwrap()
+    };
+    let with_nonzero_pad_bits = |root: Root| {
+        let mut groups = to_five_bit_groups(&root.to_bytes());
+        *groups.last_mut().unwrap() |= 1;
+        bech32_encode_groups("nsci", &groups)
+    };
     refused.root("in capital letters", &spelled.to_uppercase());
     refused.root("a letter short", &spelled[..spelled.len() - 1]);
-    refused.root("a letter more", &format!("{spelled}a"));
-    refused.root("another first letter", &format!("z{}", &spelled[1..]));
+    refused.root("a letter more", &format!("{spelled}q"));
+    refused.root("wrong checksum", &flip_checksum(&spelled));
+    refused.root(
+        "wrong human-readable prefix (npub)",
+        &bech32_encode("npub", &sample.root.to_bytes()),
+    );
     refused.root("the hash as hex", &sample.root.as_hash().to_hex());
     refused.root(
-        "a CID of another kind of content",
-        &spelled.replacen("bafkrei", "bafybei", 1),
+        "sha2-256 root with non-zero trailing bech32 padding bits",
+        &with_nonzero_pad_bits(sample.root),
     );
     refused.root(
         "sha3-512 root in capital letters",
@@ -1225,15 +1445,69 @@ fn manifest() -> Json {
         "sha3-512 root a letter short",
         &spelled_sha3[..spelled_sha3.len() - 1],
     );
-    refused.root("sha3-512 root a letter more", &format!("{spelled_sha3}a"));
+    refused.root("sha3-512 root a letter more", &format!("{spelled_sha3}q"));
     refused.root(
-        "a CID with an unsupported multihash (sha2-512)",
-        &spelled_sha3.replacen("bafkriq", "bafkrig", 1),
+        "sha3-512 root wrong checksum",
+        &flip_checksum(&spelled_sha3),
     );
     refused.root(
-        "a CID with an unsupported multihash (blake3)",
-        &spelled.replacen("bafkrei", "bafkr4i", 1),
+        "sha3-512 root with non-zero trailing bech32 padding bits",
+        &with_nonzero_pad_bits(sample_sha3.root),
     );
+    refused.root(
+        "root version 0",
+        &bech32_encode(
+            "nsci",
+            &[&[0x00, 0x12][..], sample.root.as_hash().as_bytes()].concat(),
+        ),
+    );
+    refused.root(
+        "root version 2",
+        &bech32_encode(
+            "nsci",
+            &[&[0x02, 0x12][..], sample.root.as_hash().as_bytes()].concat(),
+        ),
+    );
+    refused.root(
+        "unsupported hash algorithm (sha2-512)",
+        &bech32_encode(
+            "nsci",
+            &[&[0x01, 0x13][..], sample_sha3.root.as_hash().as_bytes()].concat(),
+        ),
+    );
+    refused.root(
+        "unsupported hash algorithm (blake3)",
+        &bech32_encode(
+            "nsci",
+            &[&[0x01, 0x1e][..], sample.root.as_hash().as_bytes()].concat(),
+        ),
+    );
+    refused.root(
+        "sha2-256 algorithm code with 64-byte digest",
+        &bech32_encode(
+            "nsci",
+            &[&[0x01, 0x12][..], sample_sha3.root.as_hash().as_bytes()].concat(),
+        ),
+    );
+    refused.root(
+        "sha3-512 algorithm code with 32-byte digest",
+        &bech32_encode(
+            "nsci",
+            &[&[0x01, 0x14][..], sample.root.as_hash().as_bytes()].concat(),
+        ),
+    );
+    refused.root(
+        "a legacy CIDv1 root",
+        "bafkreif2pall7dybz7vecqka3zo24irdwabwdi4wc55jznaq75q7eaavvu",
+    );
+    refused.root(
+        "a legacy CIDv0 root",
+        "QmYwAPJzv5CZsnAzt8auVZRn5W2mN4q8G5n6kM5q9c7x1a",
+    );
+    refused.root("a root with padding", &format!("{spelled}="));
+    refused.root("a root with leading whitespace", &format!(" {spelled}"));
+    refused.root("a root with trailing newline", &format!("{spelled}\n"));
+    refused.root("a root with a null byte", &format!("{spelled}\0"));
     refused.root("nothing", "");
 
     object(vec![
@@ -1297,5 +1571,199 @@ fn the_chunking_vectors_say_what_each_file_hashes_to() {
         cases.push(object(kept));
     }
     manifest.set("cases", Json::Array(cases));
+    check_or_write(&path, &manifest);
+}
+
+#[test]
+fn the_256k_chunking_vectors_are_what_the_library_makes() {
+    let make_case = |fields: Vec<(&str, Json)>,
+                     data: &[u8],
+                     base_hashes: Option<&std::collections::BTreeSet<Hash>>| {
+        let chunks = Chunking::FastCdc256kV1.cut(data);
+        let mut end = 0_u64;
+        let mut boundaries = Vec::new();
+        let mut hashes = Vec::new();
+        let mut items = Vec::new();
+        let mut reused = Vec::new();
+        for chunk in chunks {
+            end += chunk.len() as u64;
+            boundaries.push(number(end));
+            let h = Hash::of(HashAlg::Sha256, chunk);
+            hashes.push(text(h.to_hex()));
+            items.push(ChunkRef {
+                hash: h,
+                length: chunk.len() as u32,
+            });
+            if let Some(base) = base_hashes {
+                reused.push(Json::Bool(base.contains(&h)));
+            }
+        }
+        let list = FileList::new(HashAlg::Sha256, items).unwrap();
+        list.check_chunking(Chunking::FastCdc256kV1).unwrap();
+        let mut out = fields;
+        out.push(("boundaries", Json::Array(boundaries)));
+        out.push(("chunk_sha256", Json::Array(hashes)));
+        if base_hashes.is_some() {
+            out.push(("reused", Json::Array(reused)));
+        }
+        out.push(("file_hash", text(list.hash().to_hex())));
+        object(out)
+    };
+
+    let base_2mib = bytes("scionic-fastcdc-256k-v1:corpus:random_2mib", 2 << 20);
+    let base_hashes: std::collections::BTreeSet<Hash> = Chunking::FastCdc256kV1
+        .cut(&base_2mib)
+        .iter()
+        .map(|c| Hash::of(HashAlg::Sha256, c))
+        .collect();
+
+    let mut cases = Vec::new();
+    for (name, seed, length) in [
+        (
+            "below_min_32kib",
+            "scionic-fastcdc-256k-v1:corpus:below_min_32kib",
+            32 << 10,
+        ),
+        (
+            "exactly_min_64kib",
+            "scionic-fastcdc-256k-v1:corpus:exactly_min_64kib",
+            64 << 10,
+        ),
+        (
+            "min_plus_one",
+            "scionic-fastcdc-256k-v1:corpus:min_plus_one",
+            (64 << 10) + 1,
+        ),
+        (
+            "random_512kib",
+            "scionic-fastcdc-256k-v1:corpus:random_512kib",
+            512 << 10,
+        ),
+        (
+            "random_2mib",
+            "scionic-fastcdc-256k-v1:corpus:random_2mib",
+            2 << 20,
+        ),
+        (
+            "random_5mib",
+            "scionic-fastcdc-256k-v1:corpus:random_5mib",
+            5 << 20,
+        ),
+    ] {
+        let data = bytes(seed, length);
+        cases.push(make_case(
+            vec![
+                ("name", text(name)),
+                ("kind", text("corpus")),
+                ("seed", text(seed)),
+                ("length", number(length as u64)),
+            ],
+            &data,
+            None,
+        ));
+    }
+    let zeros = vec![0_u8; 5 << 20];
+    cases.push(make_case(
+        vec![
+            ("name", text("zeros_5mib")),
+            ("kind", text("zeros")),
+            ("length", number(zeros.len() as u64)),
+        ],
+        &zeros,
+        None,
+    ));
+
+    // Edit cases derived from random_2mib.
+    let mid_ins_payload = bytes("scionic-fastcdc-256k-v1:corpus:edit_insert_4kib_mid", 4096);
+    let mid_ins = [
+        &base_2mib[..1 << 20],
+        &mid_ins_payload,
+        &base_2mib[1 << 20..],
+    ]
+    .concat();
+    cases.push(make_case(
+        vec![
+            ("name", text("edit_insert_4kib_mid")),
+            ("kind", text("edit")),
+            ("length", number(mid_ins.len() as u64)),
+            ("base", text("random_2mib")),
+            ("op", text("insert")),
+            ("offset", number(1 << 20)),
+            ("edit_length", number(4096)),
+            (
+                "payload_seed",
+                text("scionic-fastcdc-256k-v1:corpus:edit_insert_4kib_mid"),
+            ),
+        ],
+        &mid_ins,
+        Some(&base_hashes),
+    ));
+
+    let mid_del = [
+        &base_2mib[..768 << 10],
+        &base_2mib[(768 << 10) + (16 << 10)..],
+    ]
+    .concat();
+    cases.push(make_case(
+        vec![
+            ("name", text("edit_delete_16kib_mid")),
+            ("kind", text("edit")),
+            ("length", number(mid_del.len() as u64)),
+            ("base", text("random_2mib")),
+            ("op", text("delete")),
+            ("offset", number(768 << 10)),
+            ("edit_length", number(16 << 10)),
+        ],
+        &mid_del,
+        Some(&base_hashes),
+    ));
+
+    let prep_payload = bytes("scionic-fastcdc-256k-v1:corpus:edit_prepend_4kib", 4096);
+    let prep = [&prep_payload[..], &base_2mib[..]].concat();
+    cases.push(make_case(
+        vec![
+            ("name", text("edit_prepend_4kib")),
+            ("kind", text("edit")),
+            ("length", number(prep.len() as u64)),
+            ("base", text("random_2mib")),
+            ("op", text("insert")),
+            ("edit_length", number(4096)),
+            (
+                "payload_seed",
+                text("scionic-fastcdc-256k-v1:corpus:edit_prepend_4kib"),
+            ),
+        ],
+        &prep,
+        Some(&base_hashes),
+    ));
+
+    let app_payload = bytes("scionic-fastcdc-256k-v1:corpus:edit_append_4kib", 4096);
+    let app = [&base_2mib[..], &app_payload[..]].concat();
+    cases.push(make_case(
+        vec![
+            ("name", text("edit_append_4kib")),
+            ("kind", text("edit")),
+            ("length", number(app.len() as u64)),
+            ("base", text("random_2mib")),
+            ("op", text("insert")),
+            ("offset", number(2 << 20)),
+            ("edit_length", number(4096)),
+            (
+                "payload_seed",
+                text("scionic-fastcdc-256k-v1:corpus:edit_append_4kib"),
+            ),
+        ],
+        &app,
+        Some(&base_hashes),
+    ));
+
+    let manifest = object(vec![
+        ("spec", text("fastcdc-256k-v1")),
+        ("cases", Json::Array(cases)),
+    ]);
+    let path = spec("fastcdc-256k-vectors/manifest.json");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     check_or_write(&path, &manifest);
 }

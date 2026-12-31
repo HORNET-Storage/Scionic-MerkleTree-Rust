@@ -17,28 +17,36 @@
 //! goes the longest frame that can answer it, so a peer cannot make a
 //! receiver set aside more memory than the tree it trusts calls for.
 
-use crate::fastcdc::FASTCDC_MIN_SIZE;
+use crate::bundle::validate_frame_bounds;
+use crate::digests::DigestMap;
+use crate::fastcdc::{FASTCDC_256K_MIN_SIZE, FASTCDC_MIN_SIZE};
 use crate::format::{
     check_name, ChunkRef, Chunking, Entry, FileList, FolderBranch, Kind, OpenFile, OpenFolder,
-    Record, Target, MAX_CARRIED_NODES, MAX_FOLDER_DEPTH, MAX_NAME_BYTES, MAX_RECORD_BYTES,
+    Record, Target, MAX_CARRIED_NODES, MAX_FOLDER_DEPTH, MAX_NAME_BYTES,
 };
-use crate::hash::{Hash, HashAlg, Root};
-use crate::intake::{Arrived, ChunkFrames, Intake, Summary, TakingIn};
+use crate::hash::{Hash, HashAlg, Root, MAX_DIGEST_BYTES};
+use crate::intake::{Arrived, ChunkFrames, Intake, IntakeOptions, Summary, TakingIn};
 use crate::read::{file_of, folder_of, record_of};
-use crate::store::{check_chunk, damaged, lent, ChunksAhead, Store, Stored};
+use crate::store::{check_chunk, damaged, lent, load_file, ChunksAhead, Store, Stored};
+use crate::tree::MAX_LIST_ITEMS;
 use crate::wire::{
-    file_branch_frame, file_list_frame, folder_branch_frame, folder_list_frame, have_frame,
-    read_next, refused_frame, write_end, write_frame, write_framed, Frame, HaveMap, Next, Refusal,
-    Request, BUNDLE_MAGIC, FRAME_CHUNK, FRAME_FILE_LIST, FRAME_FOLDER_LIST, FRAME_REFUSED,
-    MAX_REQUEST_BYTES,
+    bundle_entry_bytes, file_branch_frame, file_list_frame, folder_branch_frame, folder_list_frame,
+    have_frame, is_known_request_tag, read_next, refused_frame, write_end, write_frame,
+    write_framed, Frame, HaveMap, Next, Refusal, Request, BUNDLE_INDEX_MAGIC, BUNDLE_MAGIC,
+    BUNDLE_TRAILER_BYTES, FRAME_CHUNK, FRAME_FILE_LIST, FRAME_FOLDER_LIST, FRAME_RECORD,
+    FRAME_REFUSED, MAX_REQUEST_BYTES,
 };
 use crate::{Error, Result};
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::sync::{Arc, Mutex, TryLockError};
 
 /// The most requests [`fetch`] sends before it looks at what is still wanted.
 const REQUESTS_PER_ROUND: usize = 64;
+
+/// How many items of a file's list [`export`] looks at before it writes the
+/// chunks among them that are new.
+const EXPORTED_AT_ONCE: usize = 1 << 12;
 /// The most items of a list that one answer shows.
 const MAX_BRANCH_ITEMS: u64 = 16_384;
 /// The most chunks that one answer sends.
@@ -111,9 +119,10 @@ fn file_branch_limit(alg: HashAlg, items: u64) -> usize {
 fn most_chunks_in(chunking: Chunking, length: u64) -> u64 {
     let shortest = match chunking {
         Chunking::FastCdcV1 => FASTCDC_MIN_SIZE as u64 + 1,
+        Chunking::FastCdc256kV1 => FASTCDC_256K_MIN_SIZE as u64 + 1,
         Chunking::Fixed(chunk) => u64::from(chunk.get()),
     };
-    length / shortest + 2
+    (length / shortest).saturating_add(2).min(MAX_LIST_ITEMS)
 }
 
 /// Something that answers requests: a connection to another machine, or a
@@ -151,18 +160,17 @@ pub trait Peer {
     }
 }
 
-/// How many items of lists a responder keeps between requests, for each of
-/// the three kinds it keeps, unless it is told otherwise. This many items of
-/// files' lists stand for about half a terabyte of files.
-const RECENT_ITEMS: u64 = 1 << 18;
+/// Approximate decoded bytes a responder keeps between requests, for each of
+/// the three kinds it keeps, unless it is told otherwise: 64 MiB.
+const RECENT_BYTES: u64 = 64 << 20;
 
 /// The most lists of one kind that a responder keeps, however short.
 const RECENT_LISTS: usize = 64;
 
 /// The lists that were used last. Reading a list from the store and hashing
 /// it takes a pass over the whole of it, so a list that was asked about is
-/// kept for the next request. Lists are weighed by their items, and the ones
-/// used longest ago go first.
+/// kept for the next request. Lists are weighed by their estimated decoded
+/// byte size, and the ones used longest ago go first.
 struct Recent<T> {
     kept: Vec<(Hash, Arc<T>, u64)>,
 }
@@ -180,14 +188,18 @@ impl<T> Recent<T> {
         Some(value)
     }
 
-    /// Keeps `value`, and lets go of older ones while there are more than
-    /// `most` items or too many lists. The newest one always stays.
-    fn keep(&mut self, hash: Hash, value: Arc<T>, items: u64, most: u64) {
+    /// Keeps `value`, and lets go of older ones while the estimated decoded
+    /// size exceeds `most` bytes or too many lists are kept. The newest one
+    /// always stays.
+    fn keep(&mut self, hash: Hash, value: Arc<T>, bytes: u64, most: u64) {
         self.kept.retain(|(kept, _, _)| *kept != hash);
-        self.kept.push((hash, value, items.max(1)));
-        let mut total: u64 = self.kept.iter().map(|(_, _, items)| *items).sum();
+        self.kept.push((hash, value, bytes.max(1)));
+        let mut total: u64 = self
+            .kept
+            .iter()
+            .fold(0_u64, |sum, (_, _, bytes)| sum.saturating_add(*bytes));
         while self.kept.len() > 1 && (total > most || self.kept.len() > RECENT_LISTS) {
-            total -= self.kept.remove(0).2;
+            total = total.saturating_sub(self.kept.remove(0).2);
         }
     }
 }
@@ -240,19 +252,18 @@ impl<'s> Responder<'s> {
             frame: Mutex::new(Vec::new()),
             ahead: Mutex::new(ChunksAhead::new()),
             threads: 0,
-            recent: RECENT_ITEMS,
+            recent: RECENT_BYTES,
             have: true,
         }
     }
 
-    /// How many items of lists are kept between requests, for each of the
-    /// three kinds: files' lists, files' trees and folders' trees. A list
+    /// Approximate decoded bytes of lists kept between requests, for each of
+    /// the three kinds: files' lists, files' trees and folders' trees. A list
     /// that is not kept is read from the store and hashed again when it is
-    /// next asked about, which takes a pass over the whole of it. An item
-    /// kept costs some tens of bytes for a file and some hundreds for a
-    /// folder. The list that was used last is kept whatever its length.
-    pub fn recent(mut self, items: u64) -> Self {
-        self.recent = items;
+    /// next asked about, which takes a pass over the whole of it. The list
+    /// that was used last is kept whatever its size. Defaults to 64 MiB.
+    pub fn recent(mut self, bytes: u64) -> Self {
+        self.recent = bytes;
         self
     }
 
@@ -294,7 +305,12 @@ impl<'s> Responder<'s> {
             .filter(|list| list.hash() == file)
             .ok_or_else(|| damaged("a stored file's list", file))?;
         let list = Arc::new(list);
-        lock(&self.lists).keep(*file, Arc::clone(&list), list.count(), self.recent);
+        lock(&self.lists).keep(
+            *file,
+            Arc::clone(&list),
+            list.estimated_bytes(),
+            self.recent,
+        );
         Ok(Some(list))
     }
 
@@ -319,8 +335,8 @@ impl<'s> Responder<'s> {
             }
         };
         let open = Arc::new(open);
-        let items = open.list().count();
-        lock(&self.files).keep(*file, Arc::clone(&open), items, self.recent);
+        let bytes = open.estimated_bytes();
+        lock(&self.files).keep(*file, Arc::clone(&open), bytes, self.recent);
         Ok(Some(open))
     }
 
@@ -336,8 +352,8 @@ impl<'s> Responder<'s> {
             .filter(|open| open.list().hash() == folder)
             .ok_or_else(|| damaged("a stored folder's list", folder))?;
         let open = Arc::new(open);
-        let items = open.list().count();
-        lock(&self.folders).keep(*folder, Arc::clone(&open), items, self.recent);
+        let bytes = open.estimated_bytes();
+        lock(&self.folders).keep(*folder, Arc::clone(&open), bytes, self.recent);
         Ok(Some(open))
     }
 
@@ -377,6 +393,19 @@ impl<'s> Responder<'s> {
         request: &[u8],
         on_frame: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
+        let Some(&tag) = request.first() else {
+            return Err(invalid("a request is empty"));
+        };
+        if request.len() > MAX_REQUEST_BYTES {
+            return Err(Error::LimitExceeded {
+                what: "a request",
+                limit: MAX_REQUEST_BYTES as u64,
+                requested: request.len() as u64,
+            });
+        }
+        if !is_known_request_tag(tag) {
+            return on_frame(&refused_frame(Refusal::NotSupported));
+        }
         let not_held = refused_frame(Refusal::NotHeld);
         let out_of_range = refused_frame(Refusal::OutOfRange);
         match Request::decode(request)? {
@@ -523,6 +552,9 @@ fn ask_one(peer: &mut dyn Peer, request: &Request, limit: usize) -> Result<Vec<u
             Frame::Refused(Refusal::OutOfRange) => {
                 peer_error("says that what was asked for lies outside the list or the file")
             }
+            Frame::Refused(Refusal::NotSupported) => {
+                peer_error("does not support what was asked for")
+            }
             _ => peer_error("does not hold what was asked for"),
         });
     }
@@ -540,7 +572,17 @@ fn ask_one(peer: &mut dyn Peer, request: &Request, limit: usize) -> Result<Vec<u
 /// A fetch that fails can be started again: it goes on from what the store
 /// holds.
 pub fn fetch(store: &dyn Store, root: &Root, peer: &mut dyn Peer) -> Result<Summary> {
-    let mut intake = Intake::new(store, *root)?;
+    fetch_with(store, root, peer, IntakeOptions::new())
+}
+
+/// As [`fetch`], with explicit [`IntakeOptions`].
+pub fn fetch_with(
+    store: &dyn Store,
+    root: &Root,
+    peer: &mut dyn Peer,
+    options: IntakeOptions,
+) -> Result<Summary> {
+    let mut intake = Intake::with_options(store, *root, options)?;
     // Chunks that come one after another are held, and taken in together
     // by several threads while the next ones come.
     let mut frames = [ChunkFrames::new(), ChunkFrames::new()];
@@ -603,6 +645,211 @@ pub fn fetch(store: &dyn Store, root: &Root, peer: &mut dyn Peer) -> Result<Summ
     intake.finish()
 }
 
+/// The most chunks one [`fetch_file`] request asks for.
+const FILE_CHUNKS_PER_REQUEST: u32 = 64;
+
+/// Fetches one file and all of its missing chunks from a peer into `store`,
+/// given only the file's [`Target`] and its [`Chunking`] mode.
+///
+/// This is designed for workflows where an outer protocol (such as Nostr
+/// Negentropy or a folder lookup) already knows which file targets are wanted
+/// and needs verified chunk-level transfer without walking a full tree.
+/// Chunks already held in `store` are skipped by hash, and every list and chunk
+/// is verified before it is stored.
+pub fn fetch_file(
+    store: &dyn Store,
+    file: &Target,
+    chunking: Chunking,
+    peer: &mut dyn Peer,
+) -> Result<FileList> {
+    fetch_file_with(store, file, chunking, peer, IntakeOptions::new())
+}
+
+/// As [`fetch_file`], with explicit [`IntakeOptions`].
+pub fn fetch_file_with(
+    store: &dyn Store,
+    file: &Target,
+    chunking: Chunking,
+    peer: &mut dyn Peer,
+    options: IntakeOptions,
+) -> Result<FileList> {
+    file.require(Kind::File)?;
+    chunking.check()?;
+    if !options.allow_fixed && !chunking.is_content_defined() {
+        return Err(invalid("fixed chunking is for tests and is not enabled"));
+    }
+
+    // 1. Obtain and verify the FileList from the store or peer.
+    let list = match load_file(store, file) {
+        Ok(Some(list)) => {
+            list.check_chunking(chunking)?;
+            list
+        }
+        Ok(None) => fetch_file_list(store, file, chunking, peer)?,
+        Err(Error::Corrupt { .. }) => {
+            store.remove(Stored::FileList, &file.hash)?;
+            fetch_file_list(store, file, chunking, peer)?
+        }
+        Err(error) => return Err(error),
+    };
+
+    // 2. Determine which unique chunks are missing from `store`.
+    let mut seen: DigestMap<u32> = DigestMap::new(file.alg());
+    let mut missing: Vec<(u64, ChunkRef)> = Vec::new();
+    for (index, item) in list.items().iter().enumerate() {
+        match seen.find_or_insert(&item.hash, || Ok(item.length))? {
+            Some(&known_len) if known_len == item.length => continue,
+            Some(&known_len) => {
+                return Err(Error::SizeMismatch {
+                    what: "a chunk that is listed with two lengths",
+                    expected: u64::from(known_len),
+                    actual: u64::from(item.length),
+                });
+            }
+            None => {}
+        }
+        match store.size(Stored::Chunk, &item.hash)? {
+            None => missing.push((index as u64, *item)),
+            Some(size) if size == u64::from(item.length) => {}
+            Some(size) => match store.get(Stored::Chunk, &item.hash)? {
+                None => missing.push((index as u64, *item)),
+                Some(bytes) if Hash::of(item.hash.alg(), &bytes) == item.hash => {
+                    return Err(Error::SizeMismatch {
+                        what: "a held chunk",
+                        expected: u64::from(item.length),
+                        actual: size,
+                    });
+                }
+                Some(_) => {
+                    store.remove(Stored::Chunk, &item.hash)?;
+                    missing.push((index as u64, *item));
+                }
+            },
+        }
+    }
+
+    // 3. Fetch missing chunks in pipelined contiguous ranges, verifying every
+    //    chunk against the verified FileList before storing it.
+    while !missing.is_empty() {
+        let mut runs: Vec<(u64, Vec<ChunkRef>)> = Vec::new();
+        let mut cursor = 0_usize;
+        while cursor < missing.len() && runs.len() < REQUESTS_PER_ROUND {
+            let (start, first_item) = missing[cursor];
+            let mut items = vec![first_item];
+            cursor += 1;
+            while cursor < missing.len()
+                && items.len() < FILE_CHUNKS_PER_REQUEST as usize
+                && missing[cursor].0 == start + items.len() as u64
+            {
+                items.push(missing[cursor].1);
+                cursor += 1;
+            }
+            runs.push((start, items));
+        }
+
+        let asks: Vec<(Vec<u8>, usize)> = runs
+            .iter()
+            .map(|(start, items)| {
+                let req = Request::Chunks {
+                    file: file.hash,
+                    start: *start,
+                    count: items.len() as u32,
+                };
+                let longest = items
+                    .iter()
+                    .map(|item| item.length as usize)
+                    .max()
+                    .unwrap_or(0);
+                (req.encode(), (longest + 1).max(2))
+            })
+            .collect();
+
+        let mut taken = vec![0_usize; runs.len()];
+        let mut refused = vec![false; runs.len()];
+        peer.ask_all(&asks, &mut |place, frame| {
+            let (Some((_, items)), Some(got), Some(was_refused)) = (
+                runs.get(place),
+                taken.get_mut(place),
+                refused.get_mut(place),
+            ) else {
+                return Err(peer_error("answered a request that was not sent"));
+            };
+            if *was_refused {
+                return Err(peer_error("sent more after it refused"));
+            }
+            match Frame::decode(frame)? {
+                Frame::Refused(_) => {
+                    *was_refused = true;
+                }
+                Frame::Chunk(bytes) => {
+                    let item = items.get(*got).ok_or(TOO_MUCH)?;
+                    check_chunk(item, bytes, "a chunk")?;
+                    store.put(Stored::Chunk, &item.hash, bytes)?;
+                    *got += 1;
+                }
+                _ => return Err(OTHER_KIND),
+            }
+            Ok(())
+        })?;
+
+        if taken.contains(&0) {
+            return Err(peer_error("does not hold what the file needs"));
+        }
+
+        let mut next_missing: Vec<(u64, ChunkRef)> = Vec::new();
+        for ((start, items), (got, was_refused)) in
+            runs.into_iter().zip(taken.into_iter().zip(refused))
+        {
+            if got < items.len() {
+                if was_refused {
+                    return Err(peer_error("does not hold what the file needs"));
+                }
+                for (offset, item) in items.into_iter().enumerate().skip(got) {
+                    next_missing.push((start + offset as u64, item));
+                }
+            }
+        }
+        next_missing.extend_from_slice(&missing[cursor..]);
+        missing = next_missing;
+    }
+
+    Ok(list)
+}
+
+fn fetch_file_list(
+    store: &dyn Store,
+    file: &Target,
+    chunking: Chunking,
+    peer: &mut dyn Peer,
+) -> Result<FileList> {
+    let most = chunking.count_bounds(file.size).1.min(MAX_LIST_ITEMS);
+    let limit = usize::try_from(most)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(file.alg().list_item_bytes())
+        .saturating_add(1)
+        .max(2);
+    let frame = ask_one(peer, &Request::File(file.hash), limit)?;
+    let Frame::FileList(body) = Frame::decode(&frame)? else {
+        return Err(OTHER_KIND);
+    };
+    let list = FileList::decode(file.alg(), body)?;
+    if *list.hash() != file.hash {
+        return Err(Error::HashMismatch {
+            what: "a file's list",
+        });
+    }
+    if list.size() != file.size {
+        return Err(Error::SizeMismatch {
+            what: "a file's list",
+            expected: file.size,
+            actual: list.size(),
+        });
+    }
+    list.check_chunking(chunking)?;
+    store.put(Stored::FileList, &file.hash, body)?;
+    Ok(list)
+}
+
 /// A branch of a folder's entries, as a peer showed it and as it was checked.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Entries {
@@ -627,7 +874,12 @@ pub struct Remote<'p> {
 impl<'p> Remote<'p> {
     /// Asks the peer for the record of `root`, and checks it.
     pub fn open(peer: &'p mut dyn Peer, root: &Root) -> Result<Self> {
-        let frame = ask_one(peer, &Request::Record(*root), MAX_RECORD_BYTES)?;
+        Self::open_with(peer, root, IntakeOptions::new())
+    }
+
+    /// As [`Remote::open`], with explicit [`IntakeOptions`].
+    pub fn open_with(peer: &'p mut dyn Peer, root: &Root, options: IntakeOptions) -> Result<Self> {
+        let frame = ask_one(peer, &Request::Record(*root), root.alg().max_record_bytes())?;
         if Root::of_record(root.alg(), &frame) != *root {
             return Err(Error::HashMismatch { what: "a record" });
         }
@@ -636,6 +888,9 @@ impl<'p> Remote<'p> {
             return Err(invalid(
                 "a record uses another hash algorithm than its root",
             ));
+        }
+        if !options.allow_fixed && !record.chunking().is_content_defined() {
+            return Err(invalid("fixed chunking is for tests and is not enabled"));
         }
         Ok(Self {
             peer,
@@ -831,7 +1086,7 @@ impl<'p> Remote<'p> {
         file.require(Kind::File)?;
         file.require_alg(self.root.alg())?;
         let chunking = self.record.chunking();
-        let most = chunking.count_bounds(file.size).1;
+        let most = chunking.count_bounds(file.size).1.min(MAX_LIST_ITEMS);
         let limit = usize::try_from(most.div_ceil(8))
             .unwrap_or(usize::MAX)
             .saturating_add(9);
@@ -844,19 +1099,113 @@ impl<'p> Remote<'p> {
     }
 }
 
-/// Writes a whole tree to `out` as one stream: the bundle's first bytes,
-/// the record, and then every list and every chunk once, each after what
-/// names it. [`import`] reads it back.
-pub fn export(store: &dyn Store, root: &Root, out: &mut dyn Write) -> Result<()> {
-    let record = record_of(store, root)?;
-    out.write_all(&BUNDLE_MAGIC)
-        .map_err(|source| Error::Stream {
-            operation: "write a bundle",
+/// Compact in-memory index entries accumulated during [`export`], specialized
+/// by digest width so SHA-256 bundles never allocate 64-byte digest slots.
+enum ExportIndex {
+    Short(Vec<(u8, [u8; 32], u64, u32)>),
+    Long(Vec<(u8, [u8; 64], u64, u32)>),
+}
+
+impl ExportIndex {
+    fn new(alg: HashAlg) -> Self {
+        match alg {
+            HashAlg::Sha256 => Self::Short(Vec::new()),
+            HashAlg::Sha3_512 => Self::Long(Vec::new()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Short(v) => v.len(),
+            Self::Long(v) => v.len(),
+        }
+    }
+
+    fn push(&mut self, tag: u8, hash: &Hash, offset: u64, frame_len: u32) {
+        match self {
+            Self::Short(v) => {
+                let mut d = [0_u8; 32];
+                d.copy_from_slice(hash.as_bytes());
+                v.push((tag, d, offset, frame_len));
+            }
+            Self::Long(v) => {
+                let mut d = [0_u8; 64];
+                d.copy_from_slice(hash.as_bytes());
+                v.push((tag, d, offset, frame_len));
+            }
+        }
+    }
+
+    fn write_sorted(self, out: &mut dyn Write) -> Result<()> {
+        let failed = |source| Error::Stream {
+            operation: "write a bundle index",
             source,
+        };
+        match self {
+            Self::Short(mut entries) => {
+                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let mut buf = [0_u8; 1 + 32 + 8 + 4];
+                for (tag, digest, offset, len) in entries {
+                    buf[0] = tag;
+                    buf[1..33].copy_from_slice(&digest);
+                    buf[33..41].copy_from_slice(&offset.to_be_bytes());
+                    buf[41..45].copy_from_slice(&len.to_be_bytes());
+                    out.write_all(&buf).map_err(failed)?;
+                }
+            }
+            Self::Long(mut entries) => {
+                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let mut buf = [0_u8; 1 + 64 + 8 + 4];
+                for (tag, digest, offset, len) in entries {
+                    buf[0] = tag;
+                    buf[1..65].copy_from_slice(&digest);
+                    buf[65..73].copy_from_slice(&offset.to_be_bytes());
+                    buf[73..77].copy_from_slice(&len.to_be_bytes());
+                    out.write_all(&buf).map_err(failed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes a whole tree to `out` as one stream: the `SCIONIC\x02` header, the
+/// record, every list and chunk once (each after what names it), a zero-length
+/// end-of-frames sentinel, a sorted fixed-width lookup index, and a 28-byte
+/// `SCIONIDX` trailer.
+///
+/// [`import`] streams and verifies the bundle sequentially without seeking;
+/// [`crate::BundleStore`] seeks directly into the sorted index for O(log N)
+/// random-access reads without unpacking.
+pub fn export(store: &dyn Store, root: &Root, out: &mut dyn Write) -> Result<()> {
+    let alg = root.alg();
+    let record = record_of(store, root)?;
+    let write_err = |source| Error::Stream {
+        operation: "write a bundle",
+        source,
+    };
+    out.write_all(&BUNDLE_MAGIC).map_err(write_err)?;
+    let mut offset = BUNDLE_MAGIC.len() as u64;
+    let mut index = ExportIndex::new(alg);
+
+    let record_bytes = record.encode();
+    let record_len = u32::try_from(record_bytes.len()).map_err(|_| Error::LimitExceeded {
+        what: "a frame",
+        limit: u64::from(u32::MAX),
+        requested: record_bytes.len() as u64,
+    })?;
+    write_frame(out, &record_bytes)?;
+    index.push(FRAME_RECORD, root.as_hash(), offset, record_len);
+    offset = offset
+        .checked_add(4 + u64::from(record_len))
+        .ok_or(Error::SizeOverflow {
+            field: "bundle offset",
         })?;
-    write_frame(out, &record.encode())?;
+
     let mut lists: HashSet<(Kind, Hash)> = HashSet::new();
-    let mut chunks: HashSet<Hash> = HashSet::new();
+    let mut chunks: DigestMap<()> = DigestMap::new(alg);
+    let recorded = usize::try_from(record.totals().chunks).unwrap_or(usize::MAX);
+    let mut new: Vec<ChunkRef> = Vec::new();
     let mut ahead = ChunksAhead::new();
     let mut pending = vec![record.top()];
     while let Some(target) = pending.pop() {
@@ -866,33 +1215,105 @@ pub fn export(store: &dyn Store, root: &Root, out: &mut dyn Write) -> Result<()>
         match target.kind {
             Kind::Folder => {
                 let list = folder_of(store, &target)?;
-                write_framed(out, FRAME_FOLDER_LIST, &list.encode())?;
+                let encoded = list.encode();
+                let frame_len =
+                    u32::try_from(encoded.len() + 1).map_err(|_| Error::LimitExceeded {
+                        what: "a frame",
+                        limit: u64::from(u32::MAX),
+                        requested: encoded.len() as u64 + 1,
+                    })?;
+                write_framed(out, FRAME_FOLDER_LIST, &encoded)?;
+                index.push(FRAME_FOLDER_LIST, &target.hash, offset, frame_len);
+                offset =
+                    offset
+                        .checked_add(4 + u64::from(frame_len))
+                        .ok_or(Error::SizeOverflow {
+                            field: "bundle offset",
+                        })?;
                 pending.extend(list.entries().iter().rev().map(Entry::target));
             }
             Kind::File => {
                 let list = file_of(store, &target)?;
-                write_framed(out, FRAME_FILE_LIST, &list.encode())?;
-                let new: Vec<ChunkRef> = list
-                    .items()
-                    .iter()
-                    .filter(|item| chunks.insert(item.hash))
-                    .copied()
-                    .collect();
-                ahead.lend(store, &new, &mut |_, bytes| {
-                    write_framed(out, FRAME_CHUNK, bytes)
-                })?;
+                let encoded = list.encode();
+                let frame_len =
+                    u32::try_from(encoded.len() + 1).map_err(|_| Error::LimitExceeded {
+                        what: "a frame",
+                        limit: u64::from(u32::MAX),
+                        requested: encoded.len() as u64 + 1,
+                    })?;
+                write_framed(out, FRAME_FILE_LIST, &encoded)?;
+                index.push(FRAME_FILE_LIST, &target.hash, offset, frame_len);
+                offset =
+                    offset
+                        .checked_add(4 + u64::from(frame_len))
+                        .ok_or(Error::SizeOverflow {
+                            field: "bundle offset",
+                        })?;
+                let left = recorded.saturating_sub(chunks.len());
+                chunks.reserve(list.items().len().min(left));
+                for items in list.items().chunks(EXPORTED_AT_ONCE) {
+                    new.clear();
+                    for item in items {
+                        if chunks.find_or_insert(&item.hash, || Ok(()))?.is_none() {
+                            new.push(*item);
+                        }
+                    }
+                    ahead.lend(store, &new, &mut |place, bytes| {
+                        let frame_len =
+                            u32::try_from(bytes.len() + 1).map_err(|_| Error::LimitExceeded {
+                                what: "a frame",
+                                limit: u64::from(u32::MAX),
+                                requested: bytes.len() as u64 + 1,
+                            })?;
+                        write_framed(out, FRAME_CHUNK, bytes)?;
+                        index.push(FRAME_CHUNK, &new[place].hash, offset, frame_len);
+                        offset = offset.checked_add(4 + u64::from(frame_len)).ok_or(
+                            Error::SizeOverflow {
+                                field: "bundle offset",
+                            },
+                        )?;
+                        Ok(())
+                    })?;
+                }
             }
         }
     }
-    Ok(())
+
+    // End-of-frames sentinel (0u32), entry_count (u64 BE), sorted index, and
+    // 28-byte trailer.
+    write_end(out)?;
+    let entry_count = index.len() as u64;
+    out.write_all(&entry_count.to_be_bytes())
+        .map_err(write_err)?;
+    let index_offset = offset.checked_add(12).ok_or(Error::SizeOverflow {
+        field: "bundle offset",
+    })?;
+    index.write_sorted(out)?;
+
+    let mut trailer = [0_u8; BUNDLE_TRAILER_BYTES];
+    trailer[0] = alg.code();
+    trailer[4..12].copy_from_slice(&entry_count.to_be_bytes());
+    trailer[12..20].copy_from_slice(&index_offset.to_be_bytes());
+    trailer[20..28].copy_from_slice(&BUNDLE_INDEX_MAGIC);
+    out.write_all(&trailer).map_err(write_err)
 }
 
 /// Reads a bundle that [`export`] wrote, and takes the tree with this root
 /// from it into a store. Every frame goes through the same checks as a
-/// frame from a peer, and the tree must be whole when the stream ends. A
-/// frame for something the store holds already is passed over. A frame that
-/// nothing in the tree names is an error.
+/// frame from a peer, and the index and trailer are verified in a single
+/// sequential pass without seeking. A frame for something the store holds
+/// already is passed over. A frame that nothing in the tree names is an error.
 pub fn import(store: &dyn Store, root: &Root, input: &mut dyn Read) -> Result<Summary> {
+    import_with(store, root, input, IntakeOptions::new())
+}
+
+/// As [`import`], with explicit [`IntakeOptions`].
+pub fn import_with(
+    store: &dyn Store,
+    root: &Root,
+    input: &mut dyn Read,
+    options: IntakeOptions,
+) -> Result<Summary> {
     let mut magic = [0_u8; 8];
     input
         .read_exact(&mut magic)
@@ -903,7 +1324,7 @@ pub fn import(store: &dyn Store, root: &Root, input: &mut dyn Read) -> Result<Su
     if magic != BUNDLE_MAGIC {
         return Err(invalid("a stream does not start as a bundle does"));
     }
-    let mut intake = Intake::new(store, *root)?;
+    let mut intake = Intake::with_options(store, *root, options)?;
     // Chunks that come one after another are held, and taken in together
     // by several threads while the next ones are read, once the record is
     // in. Each frame is read after the chunk frames that are held, and one
@@ -914,6 +1335,8 @@ pub fn import(store: &dyn Store, root: &Root, input: &mut dyn Read) -> Result<Su
     // a chunk's, and those are taken here.
     let mut limit = intake.frame_limit();
     let mut recorded = intake.record().is_some();
+    let mut offset = BUNDLE_MAGIC.len() as u64;
+    let mut frames_seen = 0_u64;
     std::thread::scope(|scope| {
         let mut taking = TakingIn::new(scope, &mut intake, &mut frames);
         let read = loop {
@@ -922,33 +1345,151 @@ pub fn import(store: &dyn Store, root: &Root, input: &mut dyn Read) -> Result<Su
                 Err(error) => break Err(error),
             };
             match next {
-                Next::Frame if recorded && taking.next_is_chunk() => {
-                    if let Err(error) = taking.hold(None) {
-                        break Err(error);
-                    }
-                }
                 Next::Frame => {
-                    // What came before is taken in first.
-                    taking.take_next(&mut frame);
-                    let accepted = taking.intake().and_then(|intake| {
-                        intake.accept(&frame)?;
-                        limit = intake.frame_limit();
-                        recorded = intake.record().is_some();
-                        Ok(())
-                    });
-                    if let Err(error) = accepted {
-                        break Err(error);
+                    let frame_len = taking.next_frame_len() as u64;
+                    offset = match offset.checked_add(4 + frame_len) {
+                        Some(next_offset) => next_offset,
+                        None => {
+                            break Err(Error::SizeOverflow {
+                                field: "bundle offset",
+                            });
+                        }
+                    };
+                    frames_seen += 1;
+                    if recorded && taking.next_is_chunk() {
+                        if let Err(error) = taking.hold(None) {
+                            break Err(error);
+                        }
+                    } else {
+                        // What came before is taken in first.
+                        taking.take_next(&mut frame);
+                        let accepted = taking.intake().and_then(|intake| {
+                            intake.accept(&frame)?;
+                            limit = intake.frame_limit();
+                            recorded = intake.record().is_some();
+                            Ok(())
+                        });
+                        if let Err(error) = accepted {
+                            break Err(error);
+                        }
                     }
                 }
-                Next::End => break Err(invalid("a frame is empty")),
-                Next::Closed => break Ok(()),
+                Next::End => break Ok(()),
+                Next::Closed => break Err(invalid("a bundle ended before its index")),
             }
         };
         // What came before a failure is taken in first, and its own failure
         // is the one given.
         taking.finish().and(read)
     })?;
-    intake.finish()
+    let summary = intake.finish()?;
+    verify_stream_bundle_footer(input, root, &summary, offset, frames_seen)?;
+    Ok(summary)
+}
+
+fn read_bundle_exact(input: &mut dyn Read, buf: &mut [u8]) -> Result<()> {
+    input.read_exact(buf).map_err(|source| {
+        if source.kind() == ErrorKind::UnexpectedEof {
+            invalid("a bundle index or trailer is cut short")
+        } else {
+            Error::Stream {
+                operation: "read a bundle index",
+                source,
+            }
+        }
+    })
+}
+
+/// Validates the sorted bundle index and 28-byte trailer in O(1) memory on a
+/// streaming reader positioned immediately after the `0u32` sentinel.
+fn verify_stream_bundle_footer(
+    input: &mut dyn Read,
+    root: &Root,
+    summary: &Summary,
+    frames_end: u64,
+    frames_seen: u64,
+) -> Result<()> {
+    let alg = root.alg();
+    let dlen = alg.digest_len();
+    let expected_entries = 1_u64
+        .checked_add(summary.folders)
+        .and_then(|v| v.checked_add(summary.files))
+        .and_then(|v| v.checked_add(summary.record.totals().chunks))
+        .ok_or(Error::SizeOverflow {
+            field: "bundle entries",
+        })?;
+    let mut count_bytes = [0_u8; 8];
+    read_bundle_exact(input, &mut count_bytes)?;
+    let entry_count = u64::from_be_bytes(count_bytes);
+    if entry_count != expected_entries || entry_count > frames_seen {
+        return Err(invalid(
+            "a bundle index entry count does not match the tree",
+        ));
+    }
+
+    let width = bundle_entry_bytes(alg);
+    let mut raw = [0_u8; 1 + MAX_DIGEST_BYTES + 8 + 4];
+    let mut prev_tag = 0_u8;
+    let mut prev_digest = [0_u8; MAX_DIGEST_BYTES];
+    for idx in 0..entry_count {
+        read_bundle_exact(input, &mut raw[..width])?;
+        let tag = raw[0];
+        let digest = &raw[1..1 + dlen];
+        let frame_offset = u64::from_be_bytes(raw[1 + dlen..1 + dlen + 8].try_into().unwrap());
+        let frame_len = u32::from_be_bytes(raw[1 + dlen + 8..1 + dlen + 12].try_into().unwrap());
+        validate_frame_bounds(alg, frames_end, tag, frame_offset, frame_len)?;
+        if idx == 0 {
+            if tag != FRAME_RECORD
+                || frame_offset != BUNDLE_MAGIC.len() as u64
+                || digest != root.as_hash().as_bytes()
+            {
+                return Err(invalid(
+                    "a bundle index must begin with the tree record at offset 8",
+                ));
+            }
+        } else {
+            if tag == FRAME_RECORD {
+                return Err(invalid("a bundle index holds more than one record"));
+            }
+            if tag < prev_tag || (tag == prev_tag && digest <= &prev_digest[..dlen]) {
+                return Err(invalid(
+                    "a bundle index is not strictly sorted by kind and digest",
+                ));
+            }
+        }
+        prev_tag = tag;
+        prev_digest[..dlen].copy_from_slice(digest);
+    }
+
+    let mut trailer = [0_u8; BUNDLE_TRAILER_BYTES];
+    read_bundle_exact(input, &mut trailer)?;
+    let expected_index_offset = frames_end.checked_add(12).ok_or(Error::SizeOverflow {
+        field: "bundle offset",
+    })?;
+    if trailer[0] != alg.code()
+        || trailer[1..4] != [0, 0, 0]
+        || u64::from_be_bytes(trailer[4..12].try_into().unwrap()) != entry_count
+        || u64::from_be_bytes(trailer[12..20].try_into().unwrap()) != expected_index_offset
+        || trailer[20..28] != BUNDLE_INDEX_MAGIC
+    {
+        return Err(invalid("a bundle trailer does not match its index"));
+    }
+
+    // Refuse any trailing bytes after the trailer.
+    let mut extra = [0_u8; 1];
+    loop {
+        match input.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(invalid("a bundle has bytes after its trailer")),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(source) => {
+                return Err(Error::Stream {
+                    operation: "read a bundle trailer",
+                    source,
+                });
+            }
+        }
+    }
 }
 
 /// Answers the requests that come in on a connection, until it ends.

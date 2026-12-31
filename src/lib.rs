@@ -15,7 +15,9 @@
 //! `spec/FORMAT.md` in this repository says exactly what each hash covers.
 
 mod build;
+mod bundle;
 mod diff;
+mod digests;
 mod disk;
 mod encoding;
 mod fastcdc;
@@ -30,35 +32,42 @@ pub mod tree;
 mod wire;
 
 pub use build::{build, build_with, BuildOptions, Builder, EntryExtra, Links};
+pub use bundle::BundleStore;
 pub use diff::{diff, diff_within, Change, DEFAULT_MAX_CHANGES};
 pub use fastcdc::{
-    FASTCDC_GEAR_SEED_PREFIX, FASTCDC_LOOSE_MASK, FASTCDC_MAX_SIZE, FASTCDC_MIN_SIZE,
-    FASTCDC_STRICT_MASK, FASTCDC_TARGET_SIZE,
+    FASTCDC_256K_LOOSE_MASK, FASTCDC_256K_MAX_SIZE, FASTCDC_256K_MIN_SIZE,
+    FASTCDC_256K_STRICT_MASK, FASTCDC_256K_TARGET_SIZE, FASTCDC_GEAR_SEED_PREFIX,
+    FASTCDC_LOOSE_MASK, FASTCDC_MAX_SIZE, FASTCDC_MIN_SIZE, FASTCDC_STRICT_MASK,
+    FASTCDC_TARGET_SIZE,
 };
 pub use format::{
     check_name, file_hash, folder_hash, ChunkRef, Chunking, Entry, ExtraData, FileBranch, FileList,
     FolderBranch, FolderList, Kind, OpenFile, OpenFolder, Record, Target, Totals,
-    CHUNKING_FASTCDC_V1, CHUNKING_KEY, MAX_CARRIED_NODES, MAX_CHUNK_BYTES, MAX_ENTRY_BYTES,
-    MAX_EXTRA_BYTES, MAX_EXTRA_NAME_BYTES, MAX_EXTRA_VALUES, MAX_EXTRA_VALUE_BYTES,
-    MAX_FOLDER_DEPTH, MAX_LIST_ITEM_BYTES, MAX_NAME_BYTES, MAX_RECORD_BYTES, TIMESTAMP_KEY,
+    CHUNKING_FASTCDC_256K_V1, CHUNKING_FASTCDC_V1, CHUNKING_KEY, MAX_CARRIED_NODES,
+    MAX_CHUNK_BYTES, MAX_ENTRY_BYTES, MAX_EXTRA_BYTES, MAX_EXTRA_NAME_BYTES, MAX_EXTRA_VALUES,
+    MAX_EXTRA_VALUE_BYTES, MAX_FOLDER_DEPTH, MAX_LIST_ITEM_BYTES, MAX_NAME_BYTES, MAX_RECORD_BYTES,
+    RESERVED_EXTRA_PREFIX, TIMESTAMP_KEY,
 };
-pub use hash::{Hash, HashAlg, Root, MAX_DIGEST_BYTES};
-pub use intake::{verify, verify_with, Accepted, Arrived, Intake, Summary, VerifyOptions};
+pub use hash::{Hash, HashAlg, Root, MAX_DIGEST_BYTES, ROOT_HRP, ROOT_VERSION};
+pub use intake::{
+    verify, verify_with, Accepted, Arrived, Intake, IntakeOptions, Summary, VerifyOptions,
+};
 pub use read::{
-    file_of, folder_of, lookup, read_file, read_file_to_vec, read_open, read_range, record_of,
-    unwritable, unwritable_on_windows, write_to_disk, write_to_disk_with, WriteOptions,
-    DEFAULT_MAX_WRITTEN_ENTRIES,
+    file_of, folder_of, lookup, read_file, read_file_to_vec, read_file_to_vec_within, read_open,
+    read_range, record_of, unwritable, unwritable_on_windows, write_to_disk, write_to_disk_with,
+    WriteOptions, DEFAULT_MAX_WRITTEN_ENTRIES,
 };
 pub use store::{MemoryStore, Store, Stored};
 pub use sync::{
-    export, fetch, import, serve, Entries, Peer, Remote, Responder, StreamPeer,
-    REQUESTS_AHEAD_BYTES,
+    export, fetch, fetch_file, fetch_file_with, fetch_with, import, import_with, serve, Entries,
+    Peer, Remote, Responder, StreamPeer, REQUESTS_AHEAD_BYTES,
 };
 pub use wire::{
     chunk_frame, file_branch_frame, file_list_frame, folder_branch_frame, folder_list_frame,
     have_frame, read_frame, refused_frame, write_frame, Frame, HaveMap, Refusal, Request,
-    BUNDLE_MAGIC, FRAME_CHUNK, FRAME_FILE_BRANCH, FRAME_FILE_LIST, FRAME_FOLDER_BRANCH,
-    FRAME_FOLDER_LIST, FRAME_HAVE, FRAME_RECORD, FRAME_REFUSED, MAX_REQUEST_BYTES,
+    BUNDLE_INDEX_MAGIC, BUNDLE_MAGIC, BUNDLE_TRAILER_BYTES, FRAME_CHUNK, FRAME_FILE_BRANCH,
+    FRAME_FILE_LIST, FRAME_FOLDER_BRANCH, FRAME_FOLDER_LIST, FRAME_HAVE, FRAME_RECORD,
+    FRAME_REFUSED, MAX_REQUEST_BYTES,
 };
 
 use std::fmt;
@@ -85,7 +94,7 @@ pub enum Error {
     InvalidData {
         detail: String,
     },
-    InvalidBase32,
+    InvalidBech32,
     InvalidHex,
     /// Text that is not a root.
     InvalidRoot {
@@ -178,7 +187,7 @@ impl fmt::Display for Error {
             } => write!(f, "failed to {operation} {}: {source}", path.display()),
             Self::Stream { operation, source } => write!(f, "failed to {operation}: {source}"),
             Self::InvalidData { detail } => write!(f, "malformed: {detail}"),
-            Self::InvalidBase32 => f.write_str("not lowercase base32"),
+            Self::InvalidBech32 => f.write_str("not canonical lowercase bech32"),
             Self::InvalidHex => f.write_str("not lowercase hex of the right length"),
             Self::InvalidRoot { value } => write!(f, "not a root: {value:?}"),
             Self::InvalidName { name, reason } => {

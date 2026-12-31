@@ -11,7 +11,8 @@ use scionic_merkletree::{
 use std::fs;
 use support::oracle;
 use support::{
-    bytes, contents, sample_folder, sample_tree, small_chunks, small_options, write, TempDir,
+    bytes, contents, sample_folder, sample_tree, small_chunks, small_options, verify_fixed, write,
+    TempDir,
 };
 
 #[test]
@@ -32,7 +33,7 @@ fn a_folder_has_the_same_root_wherever_it_is_and_whatever_it_is_called() {
         build(&store_c, &roundabout, &small_options()).unwrap(),
         root_a
     );
-    assert!(root_a.to_text().starts_with("bafkrei"));
+    assert!(root_a.to_text().starts_with("nsci1qyf"));
 }
 
 #[test]
@@ -49,8 +50,8 @@ fn the_root_is_what_the_format_says_it_is() {
         let root = build(&store, &top, &small_options().hash(alg)).unwrap();
         assert_eq!(root.alg(), alg);
         assert!(root.to_text().starts_with(match alg {
-            HashAlg::Sha256 => "bafkrei",
-            HashAlg::Sha3_512 => "bafkriq",
+            HashAlg::Sha256 => "nsci1qyf",
+            HashAlg::Sha3_512 => "nsci1qy2",
         }));
 
         // The same tree by the rules, written out by hand.
@@ -139,7 +140,7 @@ fn identical_things_are_stored_once() {
     assert_eq!(model.hash(), copy.hash());
     assert_eq!(model.target(), copy.target());
 
-    let summary = verify(&store, &root).unwrap();
+    let summary = verify_fixed(&store, &root).unwrap();
     let totals = summary.record.totals();
     assert_eq!((summary.files, summary.folders), (6, 5));
     assert_eq!(store.count(Stored::FileList), 6);
@@ -188,8 +189,8 @@ fn a_second_tree_adds_only_what_is_new() {
     // the same file. Two new folders: the one that holds the change, and the
     // top, which holds both.
     assert_eq!(after, (before.0 + 1, before.1 + 1, before.2 + 2));
-    verify(&store, &first).unwrap();
-    verify(&store, &second).unwrap();
+    verify_fixed(&store, &first).unwrap();
+    verify_fixed(&store, &second).unwrap();
     let renamed = lookup(&store, &second, "notes.txt").unwrap().unwrap();
     let original = lookup(&store, &first, "readme.txt").unwrap().unwrap();
     assert_eq!(renamed.hash(), original.hash());
@@ -232,7 +233,7 @@ fn a_file_that_repeats_a_chunk_reads_back_whole() {
     }
 
     let root = builder.finish(file, ExtraData::new()).unwrap();
-    let summary = verify(&store, &root).unwrap();
+    let summary = verify_fixed(&store, &root).unwrap();
     let totals = summary.record.totals();
     assert_eq!(summary.record.top().size, 48);
     assert_eq!(
@@ -261,7 +262,7 @@ fn the_same_chunk_in_two_files_is_one_chunk() {
         ])
         .unwrap();
     let root = builder.finish(top, ExtraData::new()).unwrap();
-    let totals = verify(&store, &root).unwrap().record.totals();
+    let totals = verify_fixed(&store, &root).unwrap().record.totals();
     assert_eq!((totals.chunks, totals.chunk_bytes), (3, 42));
     // The builder sorted the entries by name.
     let names: Vec<String> = folder_of(&store, &top)
@@ -291,7 +292,7 @@ fn building_with_several_workers_gives_the_same_tree() {
     for (store, root) in stores.iter().zip(&roots) {
         assert_eq!(root, &roots[0]);
         assert_eq!(contents(store), contents(&stores[0]));
-        verify(store, root).unwrap();
+        verify_fixed(store, root).unwrap();
     }
 }
 
@@ -390,7 +391,7 @@ fn every_entry_can_be_given_extra_data() {
         .unwrap()
         .unwrap();
     assert_eq!(model.hash(), plain_model.hash());
-    verify(&store, &root).unwrap();
+    verify_fixed(&store, &root).unwrap();
 }
 
 #[test]
@@ -401,7 +402,7 @@ fn a_file_on_its_own_is_a_tree() {
     write(&path, &data).unwrap();
     let store = MemoryStore::new();
     let root = build(&store, &path, &small_options()).unwrap();
-    let summary = verify(&store, &root).unwrap();
+    let summary = verify_fixed(&store, &root).unwrap();
     assert_eq!(summary.record.top().kind, Kind::File);
     assert_eq!((summary.files, summary.folders), (1, 0));
     assert_eq!(
@@ -416,7 +417,7 @@ fn a_file_on_its_own_is_a_tree() {
     let empty_path = temp.path().join("empty");
     write(&empty_path, b"").unwrap();
     let empty = build(&store, &empty_path, &small_options()).unwrap();
-    let totals = verify(&store, &empty).unwrap().record.totals();
+    let totals = verify_fixed(&store, &empty).unwrap().record.totals();
     assert_eq!(
         (totals.chunks, totals.chunk_bytes, totals.list_bytes),
         (0, 0, 0)
@@ -521,7 +522,7 @@ fn a_folder_inside_128_others_is_too_deep() {
     }
     // 128 folders, one inside the other, is the most there can be.
     let root = builder.finish(inner, ExtraData::new()).unwrap();
-    assert_eq!(verify(&store, &root).unwrap().folders, 128);
+    assert_eq!(verify_fixed(&store, &root).unwrap().folders, 128);
 
     let mut builder = Builder::new(&store, small_chunks());
     let one_more = builder
@@ -567,7 +568,7 @@ fn a_folder_inside_128_others_is_too_deep() {
     };
     // The top, 27 folders, and the hundred: 128 on the longest way down.
     let root = hundred_deep(27).unwrap();
-    verify(&store, &root).unwrap();
+    verify_fixed(&store, &root).unwrap();
     // One more on the way, and the hundred sit too deep under `far`, though
     // they are well within the limit under `near`.
     assert!(matches!(

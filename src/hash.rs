@@ -1,7 +1,8 @@
-//! Hash algorithms, content hashes, and the CID root that a tree is known by.
+//! Hash algorithms, content hashes, and the Nostr-native Bech32 root
+//! (`nsci1...`) that a tree is known by.
 
 use crate::encoding::{
-    base32_lower, base32_lower_decode, hex_lower, hex_lower_decode, sha256, sha3_512,
+    bech32_decode_lower, bech32_encode, hex_lower, hex_lower_decode, sha256, sha3_512,
 };
 use crate::format::{MAX_EXTRA_BYTES, MAX_NAME_BYTES};
 use crate::{Error, Result};
@@ -11,31 +12,38 @@ use std::str::FromStr;
 /// The largest digest length of any supported hash algorithm (SHA3-512: 64 bytes).
 pub const MAX_DIGEST_BYTES: usize = 64;
 
-/// CIDv1 version byte and raw binary multicodec byte (`0x01`, `0x55`).
-const CIDV1_RAW: [u8; 2] = [0x01, 0x55];
+/// Human-readable Bech32 prefix for a Scionic root (`nsci1...`).
+pub const ROOT_HRP: &str = "nsci";
+
+/// Binary version byte of a Scionic root payload (`[0x01, alg, digest...]`).
+pub const ROOT_VERSION: u8 = 0x01;
 
 /// The hash algorithm used throughout a Scionic Merkle tree.
 ///
-/// Discriminants are the permanent IPFS multihash codes, so every root CID
-/// self-describes the hash algorithm used for the entire tree — chunks,
-/// classic list Merkle trees, file/folder owner hashes, and the record root.
+/// Every root carries its algorithm byte (`0x12` for SHA-256, `0x14` for
+/// SHA3-512), so every tree self-describes the hash algorithm used across all
+/// chunks, classic list Merkle trees, file/folder owner hashes, and the record
+/// root.
+///
+/// [`HashAlg::Sha256`] is the standard default. [`HashAlg::Sha3_512`] is the
+/// NIST Category 5 post-quantum backup.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum HashAlg {
-    /// SHA-256 (multihash `0x12`, 32-byte digest). Default.
+    /// SHA-256 (code `0x12`, 32-byte digest). Standard default.
     #[default]
     Sha256 = 0x12,
-    /// SHA3-512 (multihash `0x14`, 64-byte digest, NIST Category 5).
+    /// SHA3-512 (code `0x14`, 64-byte digest, NIST Category 5 post-quantum backup).
     Sha3_512 = 0x14,
 }
 
 impl HashAlg {
-    /// Permanent multihash code (`0x12` for SHA-256, `0x14` for SHA3-512).
+    /// Permanent algorithm code (`0x12` for SHA-256, `0x14` for SHA3-512).
     pub const fn code(self) -> u8 {
         self as u8
     }
 
-    /// Reads a supported multihash code.
+    /// Reads a supported algorithm code.
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
             0x12 => Some(Self::Sha256),
@@ -79,17 +87,7 @@ impl HashAlg {
         self.record_fixed_bytes() + MAX_EXTRA_BYTES
     }
 
-    /// Four-byte CIDv1 raw + multihash header (`[0x01, 0x55, code, digest_len]`).
-    pub const fn cid_prefix(self) -> [u8; 4] {
-        [
-            CIDV1_RAW[0],
-            CIDV1_RAW[1],
-            self.code(),
-            self.digest_len() as u8,
-        ]
-    }
-
-    /// Canonical multihash name (`"sha2-256"` or `"sha3-512"`).
+    /// Canonical algorithm name (`"sha2-256"` or `"sha3-512"`).
     pub const fn name(self) -> &'static str {
         match self {
             Self::Sha256 => "sha2-256",
@@ -97,7 +95,7 @@ impl HashAlg {
         }
     }
 
-    /// Reads a canonical multihash name.
+    /// Reads a canonical algorithm name.
     pub fn from_name(name: &str) -> Result<Self> {
         match name {
             "sha2-256" => Ok(Self::Sha256),
@@ -128,10 +126,20 @@ impl FromStr for HashAlg {
 ///
 /// Unused trailing bytes past `alg.digest_len()` are always zero, so equality,
 /// hashing, and ordering are canonical and allocation-free.
-#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Hash {
     alg: HashAlg,
     bytes: [u8; MAX_DIGEST_BYTES],
+}
+
+/// Every byte of the digest goes into a map's own hash, and never a part of
+/// it: whoever makes a tree chooses the hashes in it, and could choose many
+/// that begin alike. The zeros after a short digest say nothing.
+impl std::hash::Hash for Hash {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u8(self.alg.code());
+        state.write(self.as_bytes());
+    }
 }
 
 impl Hash {
@@ -224,44 +232,6 @@ impl Hash {
         Ok(Self { alg, bytes })
     }
 
-    /// Encodes this hash as a canonical CIDv1 raw string (`bafkrei...` for
-    /// SHA-256, `bafkriq...` for SHA3-512).
-    pub fn to_cid(&self) -> String {
-        let len = self.alg.digest_len();
-        let total = 4 + len;
-        let mut bytes = [0_u8; 4 + MAX_DIGEST_BYTES];
-        bytes[..4].copy_from_slice(&self.alg.cid_prefix());
-        bytes[4..total].copy_from_slice(self.as_bytes());
-        let mut text = String::with_capacity(1 + (total * 8).div_ceil(5));
-        text.push('b');
-        text.push_str(&base32_lower(&bytes[..total]));
-        text
-    }
-
-    /// Parses a canonical CIDv1 raw string into its self-describing [`Hash`].
-    /// Only canonical lowercase unpadded base32 with a supported multihash code
-    /// (`0x12` SHA-256 or `0x14` SHA3-512) and exact digest length is accepted.
-    pub fn parse_cid(text: &str) -> Result<Self> {
-        let invalid = || Error::InvalidRoot {
-            value: text.chars().take(120).collect(),
-        };
-        let body = text.strip_prefix('b').ok_or_else(invalid)?;
-        let bytes = base32_lower_decode(body).map_err(|_| invalid())?;
-        if bytes.len() < 4 || bytes[..2] != CIDV1_RAW {
-            return Err(invalid());
-        }
-        let alg = HashAlg::from_code(bytes[2]).ok_or_else(invalid)?;
-        let expected_len = alg.digest_len();
-        if usize::from(bytes[3]) != expected_len || bytes.len() != 4 + expected_len {
-            return Err(invalid());
-        }
-        let hash = Self::from_slice(alg, &bytes[4..])?;
-        if hash.to_cid() != text {
-            return Err(invalid());
-        }
-        Ok(hash)
-    }
-
     /// Appends the algorithm code followed by the raw digest bytes.
     pub(crate) fn encode_tagged(&self, out: &mut Vec<u8>) {
         out.push(self.alg.code());
@@ -295,8 +265,10 @@ impl From<[u8; 64]> for Hash {
 
 /// The root of a tree: the hash of its record. It is what a tree is known by.
 ///
-/// Written out, a root is a CIDv1 raw identifier: `bafkrei...` (59 characters)
-/// for a SHA-256 tree, or `bafkriq...` (110 characters) for a SHA3-512 tree.
+/// Written out, a root is a canonical lowercase Nostr-native Bech32 identifier
+/// with HRP `"nsci"` encoding `[0x01, alg, digest...]`: `nsci1qyf...` (66
+/// characters) for a SHA-256 tree, or `nsci1qy2...` (117 characters) for a
+/// SHA3-512 tree.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Root(Hash);
 
@@ -319,15 +291,55 @@ impl Root {
         Self(Hash::of(alg, record))
     }
 
-    /// The root as text (canonical CIDv1 raw).
-    pub fn to_text(&self) -> String {
-        self.0.to_cid()
+    /// The root as canonical binary bytes (`[0x01, alg, digest...]`: 34 bytes
+    /// for SHA-256, 66 bytes for SHA3-512).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let len = self.0.digest_len();
+        let mut out = Vec::with_capacity(2 + len);
+        out.push(ROOT_VERSION);
+        out.push(self.0.alg().code());
+        out.extend_from_slice(self.0.as_bytes());
+        out
     }
 
-    /// Reads a root from its CID text. Only the one canonical spelling for a
-    /// supported hash algorithm (`sha2-256` or `sha3-512`) is accepted.
+    /// Reads a root from canonical binary bytes (`[0x01, alg, digest...]`: 34
+    /// bytes for SHA-256, 66 bytes for SHA3-512).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let invalid = || Error::InvalidData {
+            detail: "not a supported binary Scionic root identifier".to_owned(),
+        };
+        if bytes.len() < 2 || bytes[0] != ROOT_VERSION {
+            return Err(invalid());
+        }
+        let alg = HashAlg::from_code(bytes[1]).ok_or_else(invalid)?;
+        if bytes.len() != 2 + alg.digest_len() {
+            return Err(invalid());
+        }
+        Hash::from_slice(alg, &bytes[2..]).map(Self)
+    }
+
+    /// The root as canonical Nostr-native Bech32 text (`nsci1qyf...` for
+    /// SHA-256, `nsci1qy2...` for SHA3-512).
+    pub fn to_text(&self) -> String {
+        bech32_encode(ROOT_HRP, &self.to_bytes())
+    }
+
+    /// Reads a root from its Bech32 text. Only canonical lowercase `nsci1...`
+    /// strings for a supported hash algorithm (`sha2-256` or `sha3-512`) are
+    /// accepted.
     pub fn parse(text: &str) -> Result<Self> {
-        Hash::parse_cid(text).map(Self)
+        let invalid = || Error::InvalidRoot {
+            value: text.chars().take(128).collect(),
+        };
+        if text.len() != 66 && text.len() != 117 {
+            return Err(invalid());
+        }
+        let bytes = bech32_decode_lower(ROOT_HRP, text).map_err(|_| invalid())?;
+        let root = Self::from_bytes(&bytes).map_err(|_| invalid())?;
+        if root.to_text() != text {
+            return Err(invalid());
+        }
+        Ok(root)
     }
 }
 
@@ -395,27 +407,55 @@ mod tests {
     }
 
     #[test]
-    fn roots_are_written_as_cids_for_both_algorithms() {
+    fn roots_are_written_as_nsci_bech32_for_both_algorithms() {
         let sha2_root = Root::of_record(HashAlg::Sha256, b"abc");
         let sha2_text = sha2_root.to_text();
-        assert_eq!(sha2_text.len(), 59);
-        assert!(sha2_text.starts_with("bafkrei"), "{sha2_text}");
-        // The CID of the raw bytes "abc", as other tools write it.
-        assert_eq!(
-            sha2_text,
-            "bafkreif2pall7dybz7vecqka3zo24irdwabwdi4wc55jznaq75q7eaavvu"
-        );
+        assert_eq!(sha2_text.len(), 66);
+        assert!(sha2_text.starts_with("nsci1qyf"), "{sha2_text}");
+        let sha2_bytes = sha2_root.to_bytes();
+        assert_eq!(sha2_bytes.len(), 34);
+        assert_eq!(&sha2_bytes[..2], [ROOT_VERSION, 0x12]);
+        assert_eq!(&sha2_bytes[2..], sha2_root.as_hash().as_bytes());
+        assert_eq!(Root::from_bytes(&sha2_bytes).unwrap(), sha2_root);
         assert_eq!(Root::parse(&sha2_text).unwrap(), sha2_root);
         assert_eq!(sha2_text.parse::<Root>().unwrap(), sha2_root);
         assert_eq!(sha2_root.alg(), HashAlg::Sha256);
 
         let sha3_root = Root::of_record(HashAlg::Sha3_512, b"abc");
         let sha3_text = sha3_root.to_text();
-        assert_eq!(sha3_text.len(), 110);
-        assert!(sha3_text.starts_with("bafkriq"), "{sha3_text}");
+        assert_eq!(sha3_text.len(), 117);
+        assert!(sha3_text.starts_with("nsci1qy2"), "{sha3_text}");
+        let sha3_bytes = sha3_root.to_bytes();
+        assert_eq!(sha3_bytes.len(), 66);
+        assert_eq!(&sha3_bytes[..2], [ROOT_VERSION, 0x14]);
+        assert_eq!(&sha3_bytes[2..], sha3_root.as_hash().as_bytes());
+        assert_eq!(Root::from_bytes(&sha3_bytes).unwrap(), sha3_root);
         assert_eq!(Root::parse(&sha3_text).unwrap(), sha3_root);
         assert_eq!(sha3_text.parse::<Root>().unwrap(), sha3_root);
         assert_eq!(sha3_root.alg(), HashAlg::Sha3_512);
+
+        // Malformed binary roots are refused strictly.
+        assert!(Root::from_bytes(&[]).is_err());
+        assert!(Root::from_bytes(&sha2_bytes[..33]).is_err());
+        assert!(Root::from_bytes(&[&sha2_bytes[..], &[0]].concat()).is_err());
+        let mut wrong_ver = sha2_bytes.clone();
+        wrong_ver[0] = 0x02;
+        assert!(Root::from_bytes(&wrong_ver).is_err());
+        let mut wrong_alg = sha2_bytes.clone();
+        wrong_alg[1] = 0x13; // sha2-512
+        assert!(Root::from_bytes(&wrong_alg).is_err());
+
+        // Legacy CIDv1/CIDv0, NIP-19 npub, and whitespace/NUL text forms are refused.
+        assert!(
+            Root::parse("bafkreif2pall7dybz7vecqka3zo24irdwabwdi4wc55jznaq75q7eaavvu").is_err()
+        );
+        assert!(Root::parse("QmYwAPJzv5CZsnAzt8auVZRn5W2mN4q8G5n6kM5q9c7x1a").is_err());
+        assert!(
+            Root::parse("npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg").is_err()
+        );
+        assert!(Root::parse(&format!(" {sha2_text}")).is_err());
+        assert!(Root::parse(&format!("{sha2_text}\n")).is_err());
+        assert!(Root::parse(&format!("{sha2_text}\0")).is_err());
     }
 
     #[test]
@@ -423,7 +463,7 @@ mod tests {
         for alg in [HashAlg::Sha256, HashAlg::Sha3_512] {
             let text = Root::of_record(alg, b"abc").to_text();
             let mut longer = text.clone();
-            longer.push('a');
+            longer.push('q');
             for other in [
                 text.to_uppercase(),
                 text[1..].to_owned(),
@@ -434,26 +474,31 @@ mod tests {
             ] {
                 assert!(Root::parse(&other).is_err(), "{alg}: {other:?}");
             }
-            // Non-zero trailing padding bits in the final base32 letter are refused.
+            // Flipping one character breaks the Bech32 checksum.
             let mut bytes = text.into_bytes();
             let last = bytes.len() - 1;
-            bytes[last] = if bytes[last] == b'b' { b'c' } else { b'b' };
+            bytes[last] = if bytes[last] == b'q' { b'p' } else { b'q' };
             let changed = String::from_utf8(bytes).unwrap();
             assert!(Root::parse(&changed).is_err(), "{alg}: {changed:?}");
         }
 
-        // Unsupported multihash codes (e.g. sha2-512 0x13, blake3 0x1e) and
-        // mismatched digest lengths are refused.
+        // Wrong HRP, unsupported version, unsupported algorithm codes, and
+        // mismatched digest lengths with valid Bech32 checksums are all refused.
+        assert!(Root::parse(&bech32_encode(
+            "npub",
+            &Root::of_record(HashAlg::Sha256, b"abc").to_bytes()
+        ))
+        .is_err());
         for bad_raw in [
-            [&[0x01, 0x55, 0x13, 0x40][..], &[0_u8; 64]].concat(), // sha2-512
-            [&[0x01, 0x55, 0x1e, 0x20][..], &[0_u8; 32]].concat(), // blake3
-            [&[0x01, 0x55, 0x12, 0x40][..], &[0_u8; 64]].concat(), // sha2-256 claiming 64 bytes
-            [&[0x01, 0x55, 0x14, 0x20][..], &[0_u8; 32]].concat(), // sha3-512 claiming 32 bytes
-            [&[0x01, 0x70, 0x12, 0x20][..], &[0_u8; 32]].concat(), // dag-pb codec
-            [&[0x02, 0x55, 0x12, 0x20][..], &[0_u8; 32]].concat(), // CIDv2
+            [&[0x00, 0x12][..], &[0_u8; 32]].concat(), // version 0
+            [&[0x02, 0x12][..], &[0_u8; 32]].concat(), // version 2
+            [&[0x01, 0x13][..], &[0_u8; 64]].concat(), // sha2-512
+            [&[0x01, 0x1e][..], &[0_u8; 32]].concat(), // blake3
+            [&[0x01, 0x12][..], &[0_u8; 64]].concat(), // sha2-256 with 64 bytes
+            [&[0x01, 0x14][..], &[0_u8; 32]].concat(), // sha3-512 with 32 bytes
         ] {
-            let cid = format!("b{}", base32_lower(&bad_raw));
-            assert!(Root::parse(&cid).is_err(), "{cid}");
+            let encoded = bech32_encode(ROOT_HRP, &bad_raw);
+            assert!(Root::parse(&encoded).is_err(), "{encoded}");
         }
     }
 }

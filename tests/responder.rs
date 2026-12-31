@@ -260,3 +260,60 @@ fn a_list_read_with_its_tree_is_the_list_read_alone() {
         assert!(OpenFolder::decode(alg, &unsorted).is_err());
     }
 }
+
+#[test]
+fn responder_recent_cache_bounds_decoded_bytes_with_rich_extra_data() {
+    // Regression for D8: folder entries carrying 32 ExtraData pairs have high
+    // decoded heap overhead relative to their item count, so Responder::recent
+    // budgets estimated decoded bytes rather than raw items.
+    let store = Counting {
+        inner: MemoryStore::new(),
+        lists_read: AtomicUsize::new(0),
+    };
+    let mut builder = Builder::new(&store, small_chunks());
+    let file = builder.file_from_bytes(b"payload").unwrap();
+    let mut rich = ExtraData::new();
+    for key in 0..32 {
+        rich.insert(format!("k{key:02}"), "v").unwrap();
+    }
+    let mut folders = Vec::new();
+    for id in 0..4 {
+        let entries: Vec<Entry> = (0..10)
+            .map(|n| Entry::new(format!("f{id}-{n:02}"), file, rich.clone()).unwrap())
+            .collect();
+        folders.push(builder.folder(entries).unwrap().hash);
+    }
+
+    // With a tight byte budget (~40 KiB), caching one rich folder evicts the
+    // previous one so alternating folders triggers reloads instead of growing
+    // unboundedly.
+    let tight = Responder::new(&store).recent(40 * 1024);
+    let ask = |responder: &Responder<'_>, folder: Hash| {
+        responder
+            .answer(
+                &Request::FolderName {
+                    folder,
+                    name: "f0-00".to_owned(),
+                }
+                .encode(),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+    };
+    let before = store.lists_read.load(Ordering::Relaxed);
+    ask(&tight, folders[0]);
+    ask(&tight, folders[1]);
+    ask(&tight, folders[0]);
+    let reloads = store.lists_read.load(Ordering::Relaxed) - before;
+    assert_eq!(reloads, 3, "tight byte budget must evict older rich folder");
+
+    // With a generous byte budget (default 64 MiB), all 4 folders stay cached.
+    let generous = Responder::new(&store);
+    let before = store.lists_read.load(Ordering::Relaxed);
+    for _ in 0..3 {
+        for &folder in &folders {
+            ask(&generous, folder);
+        }
+    }
+    assert_eq!(store.lists_read.load(Ordering::Relaxed) - before, 4);
+}

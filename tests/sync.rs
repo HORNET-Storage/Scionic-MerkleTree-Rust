@@ -4,15 +4,18 @@
 mod support;
 
 use scionic_merkletree::{
-    build, export, fetch, file_of, folder_of, import, lookup, record_of, verify, Error, Frame,
-    HashAlg, Kind, MemoryStore, Refusal, Remote, Request, Responder, Root, Store, Stored, Target,
-    BUNDLE_MAGIC, FRAME_CHUNK, FRAME_FILE_BRANCH, FRAME_FILE_LIST, FRAME_FOLDER_BRANCH,
-    FRAME_FOLDER_LIST, FRAME_RECORD,
+    build, export, fetch, fetch_file, fetch_file_with, file_of, folder_of, import, lookup,
+    read_file_to_vec, read_range, record_of, verify, Builder, BundleStore, Chunking, Entry, Error,
+    ExtraData, Frame, Hash, HashAlg, IntakeOptions, Kind, MemoryStore, Refusal, Remote, Request,
+    Responder, Root, Store, Stored, Target, BUNDLE_INDEX_MAGIC, BUNDLE_MAGIC, BUNDLE_TRAILER_BYTES,
+    FRAME_CHUNK, FRAME_FILE_BRANCH, FRAME_FILE_LIST, FRAME_FOLDER_BRANCH, FRAME_FOLDER_LIST,
+    FRAME_RECORD, MAX_REQUEST_BYTES,
 };
 use std::fs;
+use std::io::Cursor;
 use support::{
-    bytes, contents, sample_folder, sample_tree, sample_tree_with_hash, small_options, write,
-    TempDir, TestPeer,
+    bytes, contents, fetch_fixed, import_fixed, open_remote_fixed, sample_folder, sample_tree,
+    sample_tree_with_hash, small_options, verify_fixed, write, ScriptedPeer, TempDir, TestPeer,
 };
 
 fn target_at(store: &MemoryStore, root: &Root, path: &str) -> Target {
@@ -24,8 +27,8 @@ fn a_tree_is_fetched_whole_into_an_empty_store() {
     let (_temp, source, root) = sample_tree("sync-whole");
     let dest = MemoryStore::new();
     let mut peer = TestPeer::new(&source);
-    let summary = fetch(&dest, &root, &mut peer).unwrap();
-    assert_eq!(summary, verify(&dest, &root).unwrap());
+    let summary = fetch_fixed(&dest, &root, &mut peer).unwrap();
+    assert_eq!(summary, verify_fixed(&dest, &root).unwrap());
     assert_eq!(contents(&dest), contents(&source));
 
     // Each thing came once: the record, 5 folders, 6 files, 76 chunks.
@@ -68,7 +71,7 @@ fn chunks_are_asked_for_by_their_file_and_their_numbers() {
     let (_temp, source, root) = sample_tree("sync-numbers");
     let dest = MemoryStore::new();
     let mut peer = TestPeer::new(&source);
-    fetch(&dest, &root, &mut peer).unwrap();
+    fetch_fixed(&dest, &root, &mut peer).unwrap();
     let model = target_at(&source, &root, "weights/model.bin");
     // The file has 63 chunks, and two names. All of its chunks are asked
     // for once, in one request of 46 bytes.
@@ -102,7 +105,7 @@ fn what_a_receiver_holds_is_not_asked_for_again() {
     let source = MemoryStore::new();
     let first = build(&source, &folder, &small_options()).unwrap();
     let dest = MemoryStore::new();
-    fetch(&dest, &first, &mut TestPeer::new(&source)).unwrap();
+    fetch_fixed(&dest, &first, &mut TestPeer::new(&source)).unwrap();
 
     // A second tree: one chunk of one file changed, a file that is there
     // already under another name, and one new file of two chunks.
@@ -114,7 +117,7 @@ fn what_a_receiver_holds_is_not_asked_for_again() {
     let second = build(&source, &folder, &small_options()).unwrap();
 
     let mut peer = TestPeer::new(&source);
-    fetch(&dest, &second, &mut peer).unwrap();
+    fetch_fixed(&dest, &second, &mut peer).unwrap();
     // The record, the two folders on the way to the changes, the lists of
     // the changed file and the new one, and three chunks.
     assert_eq!(peer.wire.frames_of(FRAME_RECORD), 1);
@@ -131,12 +134,12 @@ fn what_a_receiver_holds_is_not_asked_for_again() {
         }
         .encode()
     ));
-    verify(&dest, &first).unwrap();
-    verify(&dest, &second).unwrap();
+    verify_fixed(&dest, &first).unwrap();
+    verify_fixed(&dest, &second).unwrap();
 
     // A tree that is held whole is not asked about at all.
     let mut idle = TestPeer::new(&source);
-    fetch(&dest, &second, &mut idle).unwrap();
+    fetch_fixed(&dest, &second, &mut idle).unwrap();
     assert!(idle.wire.requests.is_empty());
 }
 
@@ -151,9 +154,9 @@ fn chunks_held_from_anywhere_else_are_skipped_by_their_hash() {
         dest.put(Stored::Chunk, &item.hash, &chunk).unwrap();
     }
     let mut peer = TestPeer::new(&source);
-    fetch(&dest, &root, &mut peer).unwrap();
+    fetch_fixed(&dest, &root, &mut peer).unwrap();
     assert_eq!(peer.wire.frames_of(FRAME_CHUNK), 76 - 63);
-    verify(&dest, &root).unwrap();
+    verify_fixed(&dest, &root).unwrap();
 }
 
 #[test]
@@ -168,17 +171,20 @@ fn a_fetch_that_stops_goes_on_from_what_is_held() {
         frames.into_iter().take(keep).collect()
     });
     assert!(matches!(
-        fetch(&dest, &root, &mut flaky),
+        fetch_fixed(&dest, &root, &mut flaky),
         Err(Error::Peer { .. })
     ));
     assert_eq!(flaky.wire.frames.len(), 30);
-    assert!(matches!(verify(&dest, &root), Err(Error::Missing { .. })));
+    assert!(matches!(
+        verify_fixed(&dest, &root),
+        Err(Error::Missing { .. })
+    ));
 
     let mut peer = TestPeer::new(&source);
-    fetch(&dest, &root, &mut peer).unwrap();
+    fetch_fixed(&dest, &root, &mut peer).unwrap();
     assert_eq!(peer.wire.frames.len(), 88 - 30, "nothing came twice");
     assert_eq!(peer.wire.frames_of(FRAME_RECORD), 0);
-    verify(&dest, &root).unwrap();
+    verify_fixed(&dest, &root).unwrap();
 }
 
 #[test]
@@ -186,7 +192,7 @@ fn one_name_is_looked_up_without_the_folder() {
     let (_temp, source, root) = sample_tree("sync-name");
     let mut peer = TestPeer::new(&source);
     {
-        let mut remote = Remote::open(&mut peer, &root).unwrap();
+        let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
         assert_eq!(remote.record(), &record_of(&source, &root).unwrap());
         for path in [
             "readme.txt",
@@ -232,7 +238,7 @@ fn a_stretch_of_a_file_is_read_without_the_rest() {
     let content = bytes("model", 1_000);
     let mut peer = TestPeer::new(&source);
     {
-        let mut remote = Remote::open(&mut peer, &root).unwrap();
+        let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
         let mut out = Vec::new();
         remote.read(&model, 100, 333, &mut out).unwrap();
         assert_eq!(out, &content[100..433]);
@@ -252,7 +258,7 @@ fn a_stretch_of_a_file_is_read_without_the_rest() {
     ));
 
     let mut peer = TestPeer::new(&source);
-    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
     for (offset, length) in [
         (0, 1),
         (0, 16),
@@ -283,7 +289,7 @@ fn every_stretch_of_a_small_file_reads_back_from_a_peer() {
     let shard = target_at(&source, &root, "weights/shards/a.bin");
     let content = bytes("shard-a", 100);
     let mut peer = TestPeer::new(&source);
-    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
     for offset in 0..100_usize {
         for length in 1..=100 - offset {
             let mut out = Vec::new();
@@ -304,7 +310,7 @@ fn a_branch_of_a_folders_entries_is_listed() {
     let all = folder_of(&source, &weights).unwrap();
     assert_eq!(all.count(), 3);
     let mut peer = TestPeer::new(&source);
-    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
 
     let listed = remote.entries(&weights, 0, 10).unwrap();
     assert_eq!((listed.total, listed.start), (3, 0));
@@ -335,7 +341,7 @@ fn a_peer_says_which_chunks_it_holds() {
             .unwrap();
     }
     let mut peer = TestPeer::new(&source);
-    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
     let map = remote.have(&model).unwrap();
     assert_eq!((map.count(), map.held()), (63, 60));
     let missing: Vec<u64> = (0..63).filter(|number| !map.get(*number)).collect();
@@ -350,7 +356,9 @@ fn a_tree_goes_through_a_bundle_and_back() {
     let mut bundle = Vec::new();
     export(&source, &root, &mut bundle).unwrap();
     assert_eq!(bundle[..8], BUNDLE_MAGIC);
-    // Each thing once: 88 frames, each with four bytes for its length.
+    // Each thing once: 88 frames (with 4-byte length prefixes and 1-byte tags on
+    // non-record frames), followed by 0u32 sentinel (4 B), entry_count (8 B),
+    // 88 sorted SHA-256 index entries (45 B each), and the 28-byte trailer.
     let bytes_kept: u64 = [
         Stored::Chunk,
         Stored::FileList,
@@ -360,39 +368,44 @@ fn a_tree_goes_through_a_bundle_and_back() {
     .iter()
     .map(|kind| source.bytes(*kind))
     .sum();
-    assert_eq!(bundle.len() as u64, 8 + bytes_kept + 88 * 4 + 87);
+    let index_bytes = 4 + 8 + 88 * (1 + 32 + 8 + 4) + BUNDLE_TRAILER_BYTES as u64;
+    assert_eq!(
+        bundle.len() as u64,
+        8 + bytes_kept + 88 * 4 + 87 + index_bytes
+    );
+    assert_eq!(&bundle[bundle.len() - 8..], &BUNDLE_INDEX_MAGIC);
 
     let dest = MemoryStore::new();
-    let summary = import(&dest, &root, &mut bundle.as_slice()).unwrap();
-    assert_eq!(summary, verify(&dest, &root).unwrap());
+    let summary = import_fixed(&dest, &root, &mut bundle.as_slice()).unwrap();
+    assert_eq!(summary, verify_fixed(&dest, &root).unwrap());
     assert_eq!(contents(&dest), contents(&source));
     // Into a store that holds it all already: nothing is kept twice.
-    import(&dest, &root, &mut bundle.as_slice()).unwrap();
+    import_fixed(&dest, &root, &mut bundle.as_slice()).unwrap();
     assert_eq!(contents(&dest), contents(&source));
 
     // A bundle as a file on disk.
     let path = temp.path().join("tree.bundle");
     export(&source, &root, &mut fs::File::create(&path).unwrap()).unwrap();
     let from_disk = MemoryStore::new();
-    import(&from_disk, &root, &mut fs::File::open(&path).unwrap()).unwrap();
+    import_fixed(&from_disk, &root, &mut fs::File::open(&path).unwrap()).unwrap();
     assert_eq!(contents(&from_disk), contents(&source));
 
     // A bundle that stops early leaves a tree that is not whole, and says so.
     for cut in [0, 7, 8, 9, 200, bundle.len() - 1] {
         let short = MemoryStore::new();
         assert!(
-            import(&short, &root, &mut &bundle[..cut]).is_err(),
+            import_fixed(&short, &root, &mut &bundle[..cut]).is_err(),
             "cut at {cut}"
         );
     }
     // A stream that is no bundle.
     let mut other = bundle.clone();
     other[0] ^= 1;
-    assert!(import(&MemoryStore::new(), &root, &mut other.as_slice()).is_err());
+    assert!(import_fixed(&MemoryStore::new(), &root, &mut other.as_slice()).is_err());
     // A bundle of one tree is not taken for another.
     let wrong = Root::of_record(HashAlg::Sha256, b"another tree");
     assert!(matches!(
-        import(&MemoryStore::new(), &wrong, &mut bundle.as_slice()),
+        import_fixed(&MemoryStore::new(), &wrong, &mut bundle.as_slice()),
         Err(Error::HashMismatch { .. })
     ));
 }
@@ -526,9 +539,41 @@ fn a_responder_says_what_it_does_not_hold_and_what_lies_outside() {
         Frame::Refused(Refusal::NotHeld)
     );
 
-    // A request that is malformed is an error, and gets no frame.
+    // An unknown request tag within MAX_REQUEST_BYTES gets Refusal::NotSupported.
+    let max_unknown = vec![0xff; MAX_REQUEST_BYTES];
+    for unknown_req in [&[0x3a][..], &[0x3a; 33][..], &max_unknown[..]] {
+        let mut got = Vec::new();
+        responder
+            .answer(unknown_req, &mut |frame| {
+                got.push(frame.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            Frame::decode(&got[0]).unwrap(),
+            Frame::Refused(Refusal::NotSupported)
+        );
+    }
+    // A client receiving Refusal::NotSupported surfaces a distinct Peer error.
+    let mut peer = ScriptedPeer {
+        script: |_| vec![vec![0x27, 3]],
+    };
+    match open_remote_fixed(&mut peer, &root).map(|_| ()) {
+        Err(Error::Peer { detail }) => assert!(detail.contains("does not support"), "{detail}"),
+        other => panic!("expected not-supported peer error, got {other:?}"),
+    }
+
+    // A request that is empty, too long, or a malformed known request is an error, and gets no frame.
+    let overlong_unknown = vec![0x3a; MAX_REQUEST_BYTES + 1];
     let mut frames = 0;
-    for request in [&[][..], &[0x30], &[0x3a; 33], &[0x37; 44]] {
+    for request in [
+        &[][..],
+        &[0x30],
+        &[0x30; 33],
+        &[0x37; 44],
+        &overlong_unknown[..],
+    ] {
         assert!(responder
             .answer(request, &mut |_| {
                 frames += 1;
@@ -544,19 +589,19 @@ fn a_responder_says_what_it_does_not_hold_and_what_lies_outside() {
 fn sha3_512_tree_syncs_through_peer_remote_and_bundle() {
     let (_temp, source, root) = sample_tree_with_hash("sync-sha3", HashAlg::Sha3_512);
     assert_eq!(root.alg(), HashAlg::Sha3_512);
-    assert!(root.to_text().starts_with("bafkriq"));
+    assert!(root.to_text().starts_with("nsci1qy2"));
 
     // Whole fetch.
     let dest = MemoryStore::new();
     let mut peer = TestPeer::new(&source);
-    let summary = fetch(&dest, &root, &mut peer).unwrap();
-    assert_eq!(summary, verify(&dest, &root).unwrap());
+    let summary = fetch_fixed(&dest, &root, &mut peer).unwrap();
+    assert_eq!(summary, verify_fixed(&dest, &root).unwrap());
     assert_eq!(contents(&dest), contents(&source));
 
     // Remote lookup, stretch read, entries, and have.
     let content = bytes("model", 1_000);
     let mut peer = TestPeer::new(&source);
-    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
     let model = remote.lookup("weights/model.bin").unwrap().unwrap();
     assert_eq!(model.hash().alg(), HashAlg::Sha3_512);
     assert!(remote.lookup("weights/absent").unwrap().is_none());
@@ -572,7 +617,252 @@ fn sha3_512_tree_syncs_through_peer_remote_and_bundle() {
     let mut bundle = Vec::new();
     export(&source, &root, &mut bundle).unwrap();
     let imported = MemoryStore::new();
-    let summary = import(&imported, &root, &mut bundle.as_slice()).unwrap();
-    assert_eq!(summary, verify(&imported, &root).unwrap());
+    let summary = import_fixed(&imported, &root, &mut bundle.as_slice()).unwrap();
+    assert_eq!(summary, verify_fixed(&imported, &root).unwrap());
     assert_eq!(contents(&imported), contents(&source));
+}
+
+#[test]
+fn indexed_bundle_store_serves_random_access_and_rejects_corruption() {
+    let temp = TempDir::new("bundle-store").unwrap();
+    let payload = bytes("bundle-store-payload", 3 << 20);
+    for (alg, chunking) in [
+        (HashAlg::Sha256, Chunking::FastCdcV1),
+        (HashAlg::Sha256, Chunking::FastCdc256kV1),
+        (HashAlg::Sha3_512, Chunking::FastCdc256kV1),
+    ] {
+        let source = MemoryStore::new();
+        let mut builder = Builder::with_hash(&source, chunking, alg);
+        let small = builder.file_from_bytes(b"hello scionic").unwrap();
+        let big = builder.file_from_bytes(&payload).unwrap();
+        let empty = builder.file_from_bytes(b"").unwrap();
+        let top = builder
+            .folder(vec![
+                Entry::new("big.bin", big, ExtraData::new()).unwrap(),
+                Entry::new("empty.bin", empty, ExtraData::new()).unwrap(),
+                Entry::new("hello.txt", small, ExtraData::new()).unwrap(),
+            ])
+            .unwrap();
+        let root = builder.finish(top, ExtraData::new()).unwrap();
+
+        let path = temp
+            .path()
+            .join(format!("{}-{}.bundle", alg.name(), chunking.tag()));
+        export(&source, &root, &mut fs::File::create(&path).unwrap()).unwrap();
+
+        // Open directly from disk with zero unpacking.
+        let bundle_store = BundleStore::open(&path).unwrap();
+        assert_eq!(bundle_store.root(), root);
+        assert_eq!(bundle_store.alg(), alg);
+        let summary = verify(&bundle_store, &root).unwrap();
+        assert_eq!(
+            bundle_store.entry_count(),
+            1 + summary.folders + summary.files + summary.record.totals().chunks
+        );
+
+        // Lookup, whole-file read, and range read straight from BundleStore.
+        let found = lookup(&bundle_store, &root, "big.bin").unwrap().unwrap();
+        assert_eq!(
+            read_file_to_vec(&bundle_store, &found.target()).unwrap(),
+            payload
+        );
+        let mut slice = Vec::new();
+        read_range(&bundle_store, &found.target(), 700_000, 123_456, &mut slice).unwrap();
+        assert_eq!(slice, &payload[700_000..823_456]);
+        let found_empty = lookup(&bundle_store, &root, "empty.bin").unwrap().unwrap();
+        assert!(read_file_to_vec(&bundle_store, &found_empty.target())
+            .unwrap()
+            .is_empty());
+
+        // Serve a Responder directly from BundleStore to both Remote and fetch.
+        let mut peer = Responder::new(&bundle_store);
+        let mut remote = Remote::open(&mut peer, &root).unwrap();
+        let mut remote_slice = Vec::new();
+        remote
+            .read(&found.target(), 1_000_000, 4096, &mut remote_slice)
+            .unwrap();
+        assert_eq!(remote_slice, &payload[1_000_000..1_004_096]);
+
+        let mirror = MemoryStore::new();
+        let fetched = fetch(&mirror, &root, &mut peer).unwrap();
+        assert_eq!(fetched, summary);
+        assert_eq!(contents(&mirror), contents(&source));
+
+        // BundleStore is strictly read-only.
+        assert!(bundle_store
+            .put(Stored::Chunk, &Hash::of(alg, b"x"), b"x")
+            .is_err());
+        assert!(bundle_store.remove(Stored::Record, root.as_hash()).is_err());
+
+        // Also test BundleStore::new on in-memory Cursor and corruptions.
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(
+            BundleStore::new(Cursor::new(raw.clone())).unwrap().root(),
+            root
+        );
+
+        // Trailing garbage byte refused by both import and BundleStore.
+        let mut with_tail = raw.clone();
+        with_tail.push(0);
+        assert!(import(&MemoryStore::new(), &root, &mut with_tail.as_slice()).is_err());
+        assert!(BundleStore::new(Cursor::new(with_tail)).is_err());
+
+        // Corrupt trailer magic refused.
+        let mut bad_magic = raw.clone();
+        *bad_magic.last_mut().unwrap() ^= 1;
+        assert!(import(&MemoryStore::new(), &root, &mut bad_magic.as_slice()).is_err());
+        assert!(BundleStore::new(Cursor::new(bad_magic)).is_err());
+
+        // Corrupt reserved byte in trailer refused.
+        let mut bad_reserved = raw.clone();
+        let trailer_start = bad_reserved.len() - BUNDLE_TRAILER_BYTES;
+        bad_reserved[trailer_start + 1] = 1;
+        assert!(import(&MemoryStore::new(), &root, &mut bad_reserved.as_slice()).is_err());
+        assert!(BundleStore::new(Cursor::new(bad_reserved)).is_err());
+
+        // Unsorted index entries refused on streaming import.
+        if bundle_store.entry_count() >= 3 {
+            let entry_width = 1 + alg.digest_len() + 8 + 4;
+            let index_offset = u64::from_be_bytes(
+                raw[trailer_start + 12..trailer_start + 20]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let mut unsorted = raw.clone();
+            let e1 = index_offset + entry_width;
+            let e2 = index_offset + 2 * entry_width;
+            let copy1 = unsorted[e1..e2].to_vec();
+            let copy2 = unsorted[e2..e2 + entry_width].to_vec();
+            unsorted[e1..e2].copy_from_slice(&copy2);
+            unsorted[e2..e2 + entry_width].copy_from_slice(&copy1);
+            assert!(import(&MemoryStore::new(), &root, &mut unsorted.as_slice()).is_err());
+        }
+    }
+}
+
+#[test]
+fn fetch_file_syncs_single_files_verifies_chunks_and_skips_held() {
+    let data = bytes("fetch-file-data", 2 << 20);
+    for (alg, chunking) in [
+        (HashAlg::Sha256, Chunking::FastCdcV1),
+        (HashAlg::Sha256, Chunking::FastCdc256kV1),
+        (HashAlg::Sha3_512, Chunking::FastCdc256kV1),
+    ] {
+        let source = MemoryStore::new();
+        let mut builder = Builder::with_hash(&source, chunking, alg);
+        let file = builder.file_from_bytes(&data).unwrap();
+        let empty = builder.file_from_bytes(b"").unwrap();
+        let source_list = file_of(&source, &file).unwrap();
+
+        // Full fetch of a single file into an empty store (no root needed!).
+        let dest = MemoryStore::new();
+        let mut peer = TestPeer::new(&source);
+        let fetched = fetch_file(&dest, &file, chunking, &mut peer).unwrap();
+        assert_eq!(fetched, source_list);
+        assert_eq!(read_file_to_vec(&dest, &file).unwrap(), data);
+        assert_eq!(dest.count(Stored::Record), 0);
+        assert_eq!(dest.count(Stored::FolderList), 0);
+
+        // Empty file fetch works cleanly.
+        let empty_list = fetch_file(&dest, &empty, chunking, &mut peer).unwrap();
+        assert!(empty_list.items().is_empty());
+        assert!(read_file_to_vec(&dest, &empty).unwrap().is_empty());
+
+        // Partial store skips already-held chunks and fetches only missing ones.
+        let partial = MemoryStore::new();
+        let first_chunk = source_list.items()[0];
+        let first_bytes = source
+            .get(Stored::Chunk, &first_chunk.hash)
+            .unwrap()
+            .unwrap();
+        partial
+            .put(Stored::Chunk, &first_chunk.hash, &first_bytes)
+            .unwrap();
+        let mut peer = TestPeer::new(&source);
+        fetch_file(&partial, &file, chunking, &mut peer).unwrap();
+        assert_eq!(read_file_to_vec(&partial, &file).unwrap(), data);
+        assert!(!peer.wire.requests.iter().any(|raw| matches!(
+            Request::decode(raw).unwrap(),
+            Request::Chunks { start: 0, .. }
+        )));
+    }
+
+    // Repeated chunks within a file (fixed-16 opt-in vs default refusal).
+    let fixed = Chunking::fixed(16).unwrap();
+    let source = MemoryStore::new();
+    let mut builder = Builder::new(&source, fixed);
+    let block = bytes("repeat-chunk", 16);
+    let repeated_data = [block.as_slice(), block.as_slice(), b"tail"].concat();
+    let repeated = builder.file_from_bytes(&repeated_data).unwrap();
+    let mut peer = TestPeer::new(&source);
+    // Fixed chunking refused by default.
+    assert!(fetch_file(&MemoryStore::new(), &repeated, fixed, &mut peer).is_err());
+    // Allowed with IntakeOptions::allow_fixed_chunking(true).
+    let dest = MemoryStore::new();
+    fetch_file_with(
+        &dest,
+        &repeated,
+        fixed,
+        &mut peer,
+        IntakeOptions::new().allow_fixed_chunking(true),
+    )
+    .unwrap();
+    assert_eq!(read_file_to_vec(&dest, &repeated).unwrap(), repeated_data);
+
+    // Tampered chunk from peer is rejected and never stored.
+    let mut bad_peer = ScriptedPeer {
+        script: |req| match Request::decode(req).unwrap() {
+            Request::File(h) => vec![scionic_merkletree::file_list_frame(
+                &source.get(Stored::FileList, &h).unwrap().unwrap(),
+            )],
+            Request::Chunks { .. } => vec![scionic_merkletree::chunk_frame(&[0xff; 16])],
+            _ => vec![],
+        },
+    };
+    let clean = MemoryStore::new();
+    assert!(fetch_file_with(
+        &clean,
+        &repeated,
+        fixed,
+        &mut bad_peer,
+        IntakeOptions::new().allow_fixed_chunking(true),
+    )
+    .is_err());
+    assert_eq!(clean.count(Stored::Chunk), 0);
+
+    // A lying file list that claims a different length for an already-held sound
+    // chunk must fail with SizeMismatch WITHOUT deleting the sound chunk.
+    let sound_store = MemoryStore::new();
+    let sound_bytes = b"0123456789abcdef";
+    let sound_hash = Hash::sha256(sound_bytes);
+    sound_store
+        .put(Stored::Chunk, &sound_hash, sound_bytes)
+        .unwrap();
+    let lying_item = scionic_merkletree::ChunkRef {
+        hash: sound_hash,
+        length: 8,
+    };
+    let lying_list = scionic_merkletree::FileList::new(HashAlg::Sha256, vec![lying_item]).unwrap();
+    let lying_target = lying_list.target();
+    let lying_bytes = lying_list.encode();
+    let mut lying_peer = ScriptedPeer {
+        script: |_| vec![scionic_merkletree::file_list_frame(&lying_bytes)],
+    };
+    assert!(matches!(
+        fetch_file_with(
+            &sound_store,
+            &lying_target,
+            fixed,
+            &mut lying_peer,
+            IntakeOptions::new().allow_fixed_chunking(true),
+        ),
+        Err(Error::SizeMismatch { .. })
+    ));
+    assert_eq!(
+        sound_store
+            .get(Stored::Chunk, &sound_hash)
+            .unwrap()
+            .as_deref(),
+        Some(sound_bytes.as_slice())
+    );
 }

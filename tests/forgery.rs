@@ -9,16 +9,16 @@
 mod support;
 
 use scionic_merkletree::{
-    export, fetch, file_of, folder_of, import, lookup, read_file, verify, Builder, Entry, Error,
-    ExtraData, FileBranch, FileList, FolderBranch, FolderList, Frame, Hash, HashAlg, Intake, Kind,
-    MemoryStore, Record, Remote, Request, Responder, Result, Root, Store, Stored, Summary, Target,
-    Totals, FRAME_CHUNK, FRAME_FILE_BRANCH, FRAME_FILE_LIST, FRAME_FOLDER_BRANCH,
-    FRAME_FOLDER_LIST, FRAME_RECORD,
+    export, file_of, folder_of, lookup, read_file, record_of, Builder, Entry, Error, ExtraData,
+    FileBranch, FileList, FolderBranch, FolderList, Frame, Hash, HashAlg, Kind, MemoryStore,
+    Record, Request, Responder, Result, Root, Store, Stored, Summary, Target, Totals, FRAME_CHUNK,
+    FRAME_FILE_BRANCH, FRAME_FILE_LIST, FRAME_FOLDER_BRANCH, FRAME_FOLDER_LIST, FRAME_RECORD,
 };
 use std::cell::Cell;
 use support::oracle;
 use support::{
-    bytes, contents, sample_tree, sample_tree_with_hash, small_chunks, ScriptedPeer, TestPeer,
+    bytes, contents, fetch_fixed, import_fixed, intake_fixed, open_remote_fixed, sample_tree,
+    sample_tree_with_hash, small_chunks, verify_fixed, ScriptedPeer, TestPeer,
 };
 
 fn target_at(store: &MemoryStore, root: &Root, path: &str) -> Target {
@@ -74,7 +74,7 @@ fn fetch_tampered<'s>(
     let dest = MemoryStore::new();
     let result = {
         let mut peer = TestPeer::tampering(source, tamper);
-        fetch(&dest, root, &mut peer)
+        fetch_fixed(&dest, root, &mut peer)
     };
     assert_only_from(&dest, source);
     (result, dest)
@@ -101,7 +101,7 @@ fn any_changed_byte_of_any_frame_is_refused() {
                 frames
             });
             assert!(result.is_err(), "frame {target}, place {place}");
-            assert!(verify(&dest, &root).is_err());
+            assert!(verify_fixed(&dest, &root).is_err());
         }
     }
 }
@@ -268,7 +268,7 @@ fn a_made_up_child_under_a_folder_or_a_file_is_refused() {
             frames
         }
     });
-    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
     assert!(remote.entry(&weights, "zz-made-up").is_err());
     assert!(remote.lookup("weights/zz-made-up").is_err());
 
@@ -374,7 +374,7 @@ fn a_real_childs_branch_does_not_carry_another_child() {
                         }
                     },
                 };
-                let mut remote = Remote::open(&mut peer, &root).unwrap();
+                let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
                 let answer = remote.entry(&weights, name);
                 let honest_answer = is_plain && list.place_of(name) == Some(place as u64);
                 let unchanged = !is_plain && entries[place].name == name.as_bytes();
@@ -413,7 +413,7 @@ fn a_real_childs_branch_does_not_carry_another_child() {
             frames
         }
     });
-    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
     let mut out = Vec::new();
     assert!(matches!(
         remote.read(&model, 100, 40, &mut out),
@@ -486,7 +486,7 @@ fn a_file_is_never_taken_for_a_folder_nor_a_list_for_a_chunk() {
     let odd = builder.file_from_bytes(&list_bytes).unwrap();
     let odd_root = builder.finish(odd, ExtraData::new()).unwrap();
     let dest = MemoryStore::new();
-    fetch(&dest, &odd_root, &mut TestPeer::new(&store)).unwrap();
+    fetch_fixed(&dest, &odd_root, &mut TestPeer::new(&store)).unwrap();
     let plain = Hash::of(HashAlg::Sha256, &list_bytes);
     assert!(dest.has(Stored::Chunk, &plain).unwrap());
     assert!(!dest.has(Stored::FileList, &plain).unwrap());
@@ -536,7 +536,7 @@ fn a_file_is_not_given_another_files_chunks() {
                 chunks.clone()
             }
         });
-        let mut remote = Remote::open(&mut peer, &root).unwrap();
+        let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
         let mut out = Vec::new();
         assert!(
             remote.read(&model, 0, 64, &mut out).is_err(),
@@ -561,7 +561,7 @@ fn a_file_is_not_given_another_files_chunks() {
             frames
         }
     });
-    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
     let mut out = Vec::new();
     assert!(remote.read(&model, 0, 64, &mut out).is_err());
     assert!(out.is_empty());
@@ -589,14 +589,14 @@ fn a_record_for_another_root_is_refused() {
     let forged = other_record.clone();
     let mut peer = TestPeer::tampering(&source, move |_, _| vec![forged.clone()]);
     assert!(matches!(
-        Remote::open(&mut peer, &root),
+        open_remote_fixed(&mut peer, &root),
         Err(Error::HashMismatch { .. })
     ));
     // The record that was asked for, with one of its totals changed.
     let mut changed = kept(&source, Stored::Record, root.as_hash());
     changed[45] ^= 1;
     let mut peer = TestPeer::tampering(&source, move |_, _| vec![changed.clone()]);
-    assert!(Remote::open(&mut peer, &root).is_err());
+    assert!(open_remote_fixed(&mut peer, &root).is_err());
 }
 
 #[test]
@@ -624,7 +624,7 @@ fn nothing_is_kept_before_it_is_tied_to_the_root() {
     let dest = MemoryStore::new();
     let refused = |frame: &[u8], what: &str| {
         let before = contents(&dest);
-        let mut intake = Intake::new(&dest, root).unwrap();
+        let mut intake = intake_fixed(&dest, root).unwrap();
         let verdict = intake.accept(frame);
         assert!(
             matches!(verdict, Err(Error::NotWanted { .. })),
@@ -633,7 +633,7 @@ fn nothing_is_kept_before_it_is_tied_to_the_root() {
         assert_eq!(contents(&dest), before, "{what}: something was kept");
     };
     let taken = |frame: &[u8], what: &str| {
-        let mut intake = Intake::new(&dest, root).unwrap();
+        let mut intake = intake_fixed(&dest, root).unwrap();
         assert!(intake.accept(frame).unwrap().kept, "{what}");
         // The same thing again is passed over, and not kept twice.
         let before = contents(&dest);
@@ -649,11 +649,11 @@ fn nothing_is_kept_before_it_is_tied_to_the_root() {
     ] {
         refused(frame, what);
     }
-    assert!(Intake::new(&dest, root).unwrap().record().is_none());
+    assert!(intake_fixed(&dest, root).unwrap().record().is_none());
     taken(&record, "the record");
     // The record's totals are there to be looked at before anything more is
     // taken.
-    let intake = Intake::new(&dest, root).unwrap();
+    let intake = intake_fixed(&dest, root).unwrap();
     assert_eq!(intake.record().unwrap().totals().chunks, 76);
     assert_eq!(intake.outstanding(), 1, "the top folder");
 
@@ -672,7 +672,7 @@ fn nothing_is_kept_before_it_is_tied_to_the_root() {
 
     assert_only_from(&dest, &source);
     assert!(matches!(
-        Intake::new(&dest, root).unwrap().finish(),
+        intake_fixed(&dest, root).unwrap().finish(),
         Err(Error::Missing { .. })
     ));
 
@@ -680,14 +680,21 @@ fn nothing_is_kept_before_it_is_tied_to_the_root() {
     // be the chunk as long as a chunk of this tree or longer.
     let mut bundle = Vec::new();
     export(&source, &root, &mut bundle).unwrap();
+    let index_offset = u64::from_be_bytes(
+        bundle[bundle.len() - 16..bundle.len() - 8]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let frames_end = index_offset - 12;
     let short_chunk = frame_with(FRAME_CHUNK, b"not of this tree");
     for chunk in [&short_chunk, &made_up_chunk] {
-        let mut extra = bundle.clone();
+        let mut extra = bundle[..frames_end].to_vec();
         extra.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
         extra.extend_from_slice(chunk);
+        extra.extend_from_slice(&bundle[frames_end..]);
         let fresh = MemoryStore::new();
         assert!(matches!(
-            import(&fresh, &root, &mut extra.as_slice()),
+            import_fixed(&fresh, &root, &mut extra.as_slice()),
             Err(Error::NotWanted { .. })
         ));
         assert_only_from(&fresh, &source);
@@ -698,7 +705,7 @@ fn nothing_is_kept_before_it_is_tied_to_the_root() {
     early.extend_from_slice(&top_list);
     early.extend_from_slice(&bundle[8..]);
     let fresh = MemoryStore::new();
-    assert!(import(&fresh, &root, &mut early.as_slice()).is_err());
+    assert!(import_fixed(&fresh, &root, &mut early.as_slice()).is_err());
     assert_eq!(contents(&fresh), Vec::new());
 }
 
@@ -729,10 +736,10 @@ fn a_peer_whose_own_store_is_wrong_is_found_out() {
         source.put(kind, &hash, &wrong).unwrap();
         // One set of checks: the same forgery is refused in the store that
         // holds it, and by whoever fetches from that store.
-        assert!(verify(&source, &root).is_err(), "{kind:?}");
+        assert!(verify_fixed(&source, &root).is_err(), "{kind:?}");
         let dest = MemoryStore::new();
         assert!(
-            fetch(&dest, &root, &mut TestPeer::new(&source)).is_err(),
+            fetch_fixed(&dest, &root, &mut TestPeer::new(&source)).is_err(),
             "{kind:?}"
         );
         assert_clean(&dest);
@@ -743,7 +750,7 @@ fn a_peer_whose_own_store_is_wrong_is_found_out() {
         source.remove(kind, &hash).unwrap();
         source.put(kind, &hash, &honest).unwrap();
     }
-    verify(&source, &root).unwrap();
+    verify_fixed(&source, &root).unwrap();
 }
 
 #[test]
@@ -769,7 +776,7 @@ fn a_file_never_comes_back_short() {
         Err(Error::Missing { .. })
     ));
     assert!(out.is_empty(), "an error, and never a shorter file");
-    assert!(verify(&dest, &root).is_err());
+    assert!(verify_fixed(&dest, &root).is_err());
 
     // The last chunk, one byte short.
     let (result, _dest) = fetch_tampered(&source, &root, move |_, frames| {
@@ -813,7 +820,7 @@ fn a_file_never_comes_back_short() {
             frames
         }
     });
-    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
     let mut out = Vec::new();
     assert!(remote.read(&model, 0, 1_000, &mut out).is_err());
     assert!(out.is_empty());
@@ -828,7 +835,7 @@ fn a_file_never_comes_back_short() {
         sent += keep;
         frames.into_iter().take(keep).collect()
     });
-    let mut remote = Remote::open(&mut peer, &root).unwrap();
+    let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
     let mut out = Vec::new();
     assert!(matches!(
         remote.read(&model, 0, 1_000, &mut out),
@@ -873,7 +880,7 @@ fn one_name_has_one_place_in_a_folder() {
         // Whole, the list is refused as soon as it is read.
         let whole = frame_with(FRAME_FOLDER_LIST, &oracle::folder_list_bytes(&entries));
         let dest = MemoryStore::new();
-        let mut intake = Intake::new(&dest, root).unwrap();
+        let mut intake = intake_fixed(&dest, root).unwrap();
         intake.accept(&record).unwrap();
         assert!(matches!(
             intake.accept(&whole),
@@ -903,7 +910,7 @@ fn one_name_has_one_place_in_a_folder() {
                         }
                     },
                 };
-                let mut remote = Remote::open(&mut peer, &root).unwrap();
+                let mut remote = open_remote_fixed(&mut peer, &root).unwrap();
                 if let Ok(answer) = remote.entry(&folder, name) {
                     accepted.push((shown, answer.map(|entry| *entry.hash())));
                 }
@@ -1047,7 +1054,7 @@ fn a_tree_that_holds_more_than_its_record_says_is_stopped() {
             .put(Stored::Record, forged_root.as_hash(), &forged.encode())
             .unwrap();
         let dest = MemoryStore::new();
-        match fetch(&dest, &forged_root, &mut TestPeer::new(&source)) {
+        match fetch_fixed(&dest, &forged_root, &mut TestPeer::new(&source)) {
             Err(Error::TotalsMismatch { field: named, .. }) => assert_eq!(named, field),
             other => panic!("{totals:?}: {other:?}"),
         }
@@ -1065,7 +1072,10 @@ fn a_tree_that_is_too_deep_is_refused_however_it_arrives() {
         inner = builder.folder(vec![entry("d", inner)]).unwrap();
     }
     let deepest_allowed = builder.finish(inner, ExtraData::new()).unwrap();
-    let totals = verify(&source, &deepest_allowed).unwrap().record.totals();
+    let totals = verify_fixed(&source, &deepest_allowed)
+        .unwrap()
+        .record
+        .totals();
 
     // One folder more, and a record for it written without the builder.
     let over = FolderList::new(HashAlg::Sha256, vec![entry("d", inner)]).unwrap();
@@ -1088,19 +1098,19 @@ fn a_tree_that_is_too_deep_is_refused_however_it_arrives() {
         .unwrap();
 
     assert!(matches!(
-        verify(&source, &forged_root),
+        verify_fixed(&source, &forged_root),
         Err(Error::TooDeep { limit: 128 })
     ));
     let dest = MemoryStore::new();
     assert!(matches!(
-        fetch(&dest, &forged_root, &mut TestPeer::new(&source)),
+        fetch_fixed(&dest, &forged_root, &mut TestPeer::new(&source)),
         Err(Error::TooDeep { limit: 128 })
     ));
     let mut bundle = Vec::new();
     assert!(matches!(export(&source, &forged_root, &mut bundle), Ok(())));
     let dest = MemoryStore::new();
     assert!(matches!(
-        import(&dest, &forged_root, &mut bundle.as_slice()),
+        import_fixed(&dest, &forged_root, &mut bundle.as_slice()),
         Err(Error::TooDeep { limit: 128 })
     ));
     assert!(scionic_merkletree::write_to_disk(
@@ -1183,7 +1193,7 @@ fn malformed_input_is_an_error_and_never_a_crash() {
 
     let responder = Responder::new(&source);
     let dest = MemoryStore::new();
-    Intake::new(&dest, root).unwrap().accept(&record).unwrap();
+    intake_fixed(&dest, root).unwrap().accept(&record).unwrap();
     for frame in &forged {
         let _ = Frame::decode(frame);
         let _ = Request::decode(frame);
@@ -1199,19 +1209,19 @@ fn malformed_input_is_an_error_and_never_a_crash() {
         });
         let _ = Root::parse(&String::from_utf8_lossy(frame));
         let _ = responder.answer(frame, &mut |_| Ok(()));
-        let _ = Intake::new(&dest, root).unwrap().accept(frame);
+        let _ = intake_fixed(&dest, root).unwrap().accept(frame);
         let mut bundle = scionic_merkletree::BUNDLE_MAGIC.to_vec();
         bundle.extend_from_slice(&(frame.len() as u32).to_be_bytes());
         bundle.extend_from_slice(frame);
-        let _ = import(&MemoryStore::new(), &root, &mut bundle.as_slice());
-        let _ = import(&MemoryStore::new(), &root, &mut frame.as_slice());
+        let _ = import_fixed(&MemoryStore::new(), &root, &mut bundle.as_slice());
+        let _ = import_fixed(&MemoryStore::new(), &root, &mut frame.as_slice());
     }
     assert!(forged.len() > 5_000);
     // Whatever got through was a true part of the tree.
     assert_only_from(&dest, &source);
     let _ = (
         kept(&source, Stored::Record, root.as_hash()),
-        verify(&source, &root).unwrap(),
+        verify_fixed(&source, &root).unwrap(),
     );
 }
 
@@ -1223,31 +1233,59 @@ fn cross_algorithm_forgeries_are_refused() {
     let rec_512 = kept(&store_b, Stored::Record, root_512.as_hash());
 
     // A SHA-256 record hashed with SHA3-512 produces a syntactically valid
-    // bafkriq... root, yet the record's own algorithm byte disagrees with the
-    // root's CID multihash code. Every entry point must refuse it.
+    // nsci1qy2... root, yet the record's own algorithm byte disagrees with the
+    // root's algorithm code. Every entry point must refuse it.
     let mismatched_512 = Root::of_record(HashAlg::Sha3_512, &rec_256);
     let mismatched_256 = Root::of_record(HashAlg::Sha256, &rec_512);
     for (fake_root, fake_record) in [(mismatched_512, &rec_256), (mismatched_256, &rec_512)] {
         let dest = MemoryStore::new();
-        assert!(Intake::new(&dest, fake_root)
-            .unwrap()
-            .accept(fake_record)
-            .is_err());
+        assert!(matches!(
+            intake_fixed(&dest, fake_root).unwrap().accept(fake_record),
+            Err(Error::InvalidData { .. })
+        ));
         assert_eq!(contents(&dest), Vec::new());
 
         let mut peer = ScriptedPeer {
             script: |_| vec![fake_record.clone()],
         };
-        assert!(fetch(&dest, &fake_root, &mut peer).is_err());
-        assert!(Remote::open(&mut peer, &fake_root).is_err());
+        assert!(matches!(
+            fetch_fixed(&dest, &fake_root, &mut peer),
+            Err(Error::InvalidData { .. })
+        ));
+        assert!(matches!(
+            open_remote_fixed(&mut peer, &fake_root),
+            Err(Error::InvalidData { .. })
+        ));
         assert_eq!(contents(&dest), Vec::new());
 
         let poisoned = MemoryStore::new();
         poisoned
             .put(Stored::Record, fake_root.as_hash(), fake_record)
             .unwrap();
-        assert!(verify(&poisoned, &fake_root).is_err());
+        // F-07: a stored record whose hash matches but whose inner alg disagrees
+        // is InvalidData (malformed tree), not Corrupt (bit-rot).
+        assert!(matches!(
+            record_of(&poisoned, &fake_root),
+            Err(Error::InvalidData { .. })
+        ));
+        assert!(matches!(
+            verify_fixed(&poisoned, &fake_root),
+            Err(Error::InvalidData { .. })
+        ));
+        assert!(matches!(
+            intake_fixed(&poisoned, fake_root),
+            Err(Error::InvalidData { .. })
+        ));
     }
+
+    // Legacy 2.5.x bundle magic (`SCIONIC\x01`) is refused.
+    let mut legacy = Vec::new();
+    export(&store_a, &root_256, &mut legacy).unwrap();
+    legacy[7] = 1;
+    assert!(matches!(
+        import_fixed(&MemoryStore::new(), &root_256, &mut legacy.as_slice()),
+        Err(Error::InvalidData { .. })
+    ));
 
     // A branch of one algorithm offered against a target of the other is refused.
     let model_256 = target_at(&store_a, &root_256, "weights/model.bin");

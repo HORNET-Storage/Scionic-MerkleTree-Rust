@@ -5,10 +5,13 @@
 mod support;
 
 use scionic_merkletree::{
-    fetch, file_of, lookup, verify, verify_with, ChunkRef, Error, ExtraData, FileList, Hash,
-    HashAlg, Intake, MemoryStore, Record, Root, Store, Stored, Totals, VerifyOptions,
+    file_of, lookup, verify_with, ChunkRef, Error, ExtraData, FileList, Hash, HashAlg, MemoryStore,
+    Record, Root, Store, Stored, Totals,
 };
-use support::{bytes, sample_tree, sample_tree_with_hash, small_chunks, TestPeer};
+use support::{
+    bytes, fetch_fixed, fixed_verify_options, intake_fixed, sample_tree, sample_tree_with_hash,
+    small_chunks, verify_fixed, TestPeer,
+};
 
 /// Puts other bytes under a hash that the store holds already.
 fn swap(store: &MemoryStore, kind: Stored, hash: &Hash, bytes: &[u8]) {
@@ -27,7 +30,7 @@ fn a_damaged_chunk_is_named_and_the_store_is_left_as_it_is() {
     let rot = bytes("rot", chunk.length as usize);
     swap(&store, Stored::Chunk, &chunk.hash, &rot);
     for workers in [0, 1, 4] {
-        match verify_with(&store, &root, VerifyOptions::new().workers(workers)) {
+        match verify_with(&store, &root, fixed_verify_options().workers(workers)) {
             Err(Error::Corrupt { what, hash }) => {
                 assert_eq!(what, "a stored chunk");
                 assert_eq!(hash, chunk.hash);
@@ -46,8 +49,8 @@ fn a_damaged_chunk_is_named_and_the_store_is_left_as_it_is() {
 fn damage_is_removed_when_asked_and_a_fetch_makes_the_tree_whole() {
     let (_temp, source, root) = sample_tree("damage-mended");
     let dest = MemoryStore::new();
-    fetch(&dest, &root, &mut TestPeer::new(&source)).unwrap();
-    verify(&dest, &root).unwrap();
+    fetch_fixed(&dest, &root, &mut TestPeer::new(&source)).unwrap();
+    verify_fixed(&dest, &root).unwrap();
     let model = lookup(&dest, &root, "weights/model.bin")
         .unwrap()
         .unwrap()
@@ -64,7 +67,7 @@ fn damage_is_removed_when_asked_and_a_fetch_makes_the_tree_whole() {
         &bytes("rot-1", same.length as usize),
     );
     swap(&dest, Stored::Chunk, &other.hash, &bytes("rot-2", 7));
-    let discard = VerifyOptions::new().discard_damaged(true);
+    let discard = fixed_verify_options().discard_damaged(true);
     assert!(matches!(
         verify_with(&dest, &root, discard),
         Err(Error::Missing {
@@ -75,8 +78,8 @@ fn damage_is_removed_when_asked_and_a_fetch_makes_the_tree_whole() {
     assert!(!dest.has(Stored::Chunk, &same.hash).unwrap());
     assert!(!dest.has(Stored::Chunk, &other.hash).unwrap());
     let mut peer = TestPeer::new(&source);
-    fetch(&dest, &root, &mut peer).unwrap();
-    verify(&dest, &root).unwrap();
+    fetch_fixed(&dest, &root, &mut peer).unwrap();
+    verify_fixed(&dest, &root).unwrap();
 
     // A list and the record: checking names them, and a fetch replaces them
     // without being told to, because it cannot go on with them.
@@ -101,7 +104,7 @@ fn damage_is_removed_when_asked_and_a_fetch_makes_the_tree_whole() {
         ),
     ] {
         swap(&dest, kind, &hash, &harmed);
-        match verify(&dest, &root) {
+        match verify_fixed(&dest, &root) {
             Err(Error::Corrupt {
                 what: named,
                 hash: damaged,
@@ -111,8 +114,8 @@ fn damage_is_removed_when_asked_and_a_fetch_makes_the_tree_whole() {
             }
             other => panic!("{what}: {other:?}"),
         }
-        fetch(&dest, &root, &mut TestPeer::new(&source)).unwrap();
-        verify(&dest, &root).unwrap();
+        fetch_fixed(&dest, &root, &mut TestPeer::new(&source)).unwrap();
+        verify_fixed(&dest, &root).unwrap();
     }
 }
 
@@ -143,7 +146,7 @@ fn a_list_that_lies_about_a_chunk_cannot_cost_a_store_the_chunk() {
     let holder = MemoryStore::new();
     holder.put(Stored::Chunk, &item.hash, &whole).unwrap();
     assert!(matches!(
-        fetch(&holder, &root, &mut TestPeer::new(&forger)),
+        fetch_fixed(&holder, &root, &mut TestPeer::new(&forger)),
         Err(Error::SizeMismatch { .. })
     ));
     assert_eq!(
@@ -153,11 +156,11 @@ fn a_list_that_lies_about_a_chunk_cannot_cost_a_store_the_chunk() {
     // The same when the list is in the store already.
     forger.put(Stored::Chunk, &item.hash, &whole).unwrap();
     assert!(matches!(
-        Intake::new(&forger, root).map(|_| ()),
+        intake_fixed(&forger, root).map(|_| ()),
         Err(Error::SizeMismatch { .. })
     ));
     assert!(matches!(
-        verify_with(&forger, &root, VerifyOptions::new().discard_damaged(true)),
+        verify_with(&forger, &root, fixed_verify_options().discard_damaged(true)),
         Err(Error::SizeMismatch { .. })
     ));
     assert!(forger.has(Stored::Chunk, &item.hash).unwrap());
@@ -167,15 +170,15 @@ fn a_list_that_lies_about_a_chunk_cannot_cost_a_store_the_chunk() {
 fn sha3_512_damage_is_found_and_mended() {
     let (_temp, source, root) = sample_tree_with_hash("damage-sha3", HashAlg::Sha3_512);
     let dest = MemoryStore::new();
-    fetch(&dest, &root, &mut TestPeer::new(&source)).unwrap();
-    verify(&dest, &root).unwrap();
+    fetch_fixed(&dest, &root, &mut TestPeer::new(&source)).unwrap();
+    verify_fixed(&dest, &root).unwrap();
     let model = lookup(&dest, &root, "weights/model.bin")
         .unwrap()
         .unwrap()
         .target();
     let chunk = file_of(&dest, &model).unwrap().items()[2];
     swap(&dest, Stored::Chunk, &chunk.hash, &bytes("rot-sha3", 16));
-    match verify(&dest, &root) {
+    match verify_fixed(&dest, &root) {
         Err(Error::Corrupt { what, hash }) => {
             assert_eq!(what, "a stored chunk");
             assert_eq!(hash, chunk.hash);
@@ -183,9 +186,9 @@ fn sha3_512_damage_is_found_and_mended() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(
-        verify_with(&dest, &root, VerifyOptions::new().discard_damaged(true)),
+        verify_with(&dest, &root, fixed_verify_options().discard_damaged(true)),
         Err(Error::Missing { .. })
     ));
-    fetch(&dest, &root, &mut TestPeer::new(&source)).unwrap();
-    verify(&dest, &root).unwrap();
+    fetch_fixed(&dest, &root, &mut TestPeer::new(&source)).unwrap();
+    verify_fixed(&dest, &root).unwrap();
 }

@@ -1,15 +1,19 @@
-//! fastcdc-v1: chunking a file by its content (FastCDC, Xia et al.
-//! 2016). It is the way a tree's files are chunked. This code and the vectors
-//! under `spec/fastcdc-vectors` define its exact bytes.
+//! Content-defined chunking (FastCDC, Xia et al. 2016).
+//!
+//! * **`fastcdc-v1`** (standard default): 512 KiB min, 2 MiB target, 8 MiB max.
+//!   Use this by default so files deduplicate uniformly across the network.
+//! * **`fastcdc-256k-v1`** (backup for poor or constrained connections): 64 KiB
+//!   min, 256 KiB target, 2 MiB max. Shares the exact same frozen gear table as
+//!   `fastcdc-v1` with sizes and masks scaled down by 8x.
 //!
 //! Chunking at a fixed size ([`Chunking::Fixed`]) is there for tests. A tree
-//! says in its record which of the two it used, and every file in it is held
-//! to that when the tree is checked.
+//! says in its record which profile it used, and every file in it is held to
+//! that when the tree is checked.
 //!
-//! Every constant in this file is frozen as fastcdc-v1. A change to a size, a
-//! mask, a gear entry or the boundary loop would be another way of chunking
-//! under another name, never a change to this one: two builders give the same
-//! file the same hash only when both cut at the same bytes.
+//! Every constant in this file is frozen. A change to a size, a mask, a gear
+//! entry or the boundary loop would be another way of chunking under another
+//! name, never a change to an existing one: two builders give the same file
+//! the same hash only when both cut at the same bytes.
 
 use crate::format::Chunking;
 use crate::threads::on_threads;
@@ -39,6 +43,24 @@ pub const FASTCDC_STRICT_MASK: u64 = 0xFFFF_FE00_0000_0000;
 /// Selects the top 19 bits (boundary ⇔ h < 2^45). Used for positions at or
 /// after `FASTCDC_TARGET_SIZE`. The loose mask is a subset of the strict.
 pub const FASTCDC_LOOSE_MASK: u64 = 0xFFFF_E000_0000_0000;
+
+/// Cut-point skipping floor for `fastcdc-256k-v1` (backup profile for poor
+/// connections): 64 KiB. Interior chunks are at least 65,537 bytes.
+pub const FASTCDC_256K_MIN_SIZE: usize = 64 * 1024;
+
+/// Normalization switch for `fastcdc-256k-v1`: 256 KiB.
+pub const FASTCDC_256K_TARGET_SIZE: usize = 256 * 1024;
+
+/// Forced-cut ceiling for `fastcdc-256k-v1`: 2 MiB.
+pub const FASTCDC_256K_MAX_SIZE: usize = 2048 * 1024;
+
+/// Selects the top 20 bits of the rolling hash (boundary ⇔ h < 2^44) for
+/// `fastcdc-256k-v1` positions before [`FASTCDC_256K_TARGET_SIZE`].
+pub const FASTCDC_256K_STRICT_MASK: u64 = 0xFFFF_F000_0000_0000;
+
+/// Selects the top 16 bits (boundary ⇔ h < 2^48) for `fastcdc-256k-v1`
+/// positions at or after [`FASTCDC_256K_TARGET_SIZE`].
+pub const FASTCDC_256K_LOOSE_MASK: u64 = 0xFFFF_0000_0000_0000;
 
 /// Frozen derivation seed for the gear table below:
 ///
@@ -135,21 +157,49 @@ pub(crate) static FASTCDC_GEAR: [u64; 256] = [
 /// the loose mask the ones from it on. This function gives exactly that, with
 /// four hashes at work side by side; the tests hold it against the one-byte
 /// loop.
-pub(crate) fn fastcdc_boundary(data: &[u8]) -> usize {
+pub(crate) fn fastcdc_boundary_profile<
+    const MIN: usize,
+    const TARGET: usize,
+    const MAX: usize,
+    const STRICT: u64,
+    const LOOSE: u64,
+>(
+    data: &[u8],
+) -> usize {
     let n = data.len();
-    if n <= FASTCDC_MIN_SIZE {
+    if n <= MIN {
         return n;
     }
-    let limit = n.min(FASTCDC_MAX_SIZE);
-    let normal = FASTCDC_TARGET_SIZE.min(limit);
+    let limit = n.min(MAX);
+    let normal = TARGET.min(limit);
     let mut h: u64 = 0;
-    if let Some(cut) = scan::<FASTCDC_STRICT_MASK>(data, FASTCDC_MIN_SIZE, normal, &mut h) {
+    if let Some(cut) = scan::<STRICT>(data, MIN, normal, &mut h) {
         return cut;
     }
-    if let Some(cut) = scan::<FASTCDC_LOOSE_MASK>(data, normal, limit, &mut h) {
+    if let Some(cut) = scan::<LOOSE>(data, normal, limit, &mut h) {
         return cut;
     }
     limit
+}
+
+pub(crate) fn fastcdc_boundary(data: &[u8]) -> usize {
+    fastcdc_boundary_profile::<
+        FASTCDC_MIN_SIZE,
+        FASTCDC_TARGET_SIZE,
+        FASTCDC_MAX_SIZE,
+        FASTCDC_STRICT_MASK,
+        FASTCDC_LOOSE_MASK,
+    >(data)
+}
+
+pub(crate) fn fastcdc_256k_boundary(data: &[u8]) -> usize {
+    fastcdc_boundary_profile::<
+        FASTCDC_256K_MIN_SIZE,
+        FASTCDC_256K_TARGET_SIZE,
+        FASTCDC_256K_MAX_SIZE,
+        FASTCDC_256K_STRICT_MASK,
+        FASTCDC_256K_LOOSE_MASK,
+    >(data)
 }
 
 /// How many bytes a hash remembers. Every step shifts it one bit to the left,
@@ -255,29 +305,59 @@ fn any_matches(hashes: &[u64; 4], mask: u64) -> bool {
     hashes[0] & mask == 0 || hashes[1] & mask == 0 || hashes[2] & mask == 0 || hashes[3] & mask == 0
 }
 
-/// The boundary definition as it is written down: one byte a step.
 #[cfg(test)]
-fn fastcdc_boundary_plain(data: &[u8]) -> usize {
+fn fastcdc_boundary_plain_profile<
+    const MIN: usize,
+    const TARGET: usize,
+    const MAX: usize,
+    const STRICT: u64,
+    const LOOSE: u64,
+>(
+    data: &[u8],
+) -> usize {
     let n = data.len();
-    if n <= FASTCDC_MIN_SIZE {
+    if n <= MIN {
         return n;
     }
-    let limit = n.min(FASTCDC_MAX_SIZE);
-    let normal = FASTCDC_TARGET_SIZE.min(limit);
+    let limit = n.min(MAX);
+    let normal = TARGET.min(limit);
     let mut h: u64 = 0;
-    for (i, &byte) in data.iter().enumerate().take(normal).skip(FASTCDC_MIN_SIZE) {
+    for (i, &byte) in data.iter().enumerate().take(normal).skip(MIN) {
         h = (h << 1).wrapping_add(FASTCDC_GEAR[byte as usize]);
-        if h & FASTCDC_STRICT_MASK == 0 {
+        if h & STRICT == 0 {
             return i + 1;
         }
     }
     for (i, &byte) in data.iter().enumerate().take(limit).skip(normal) {
         h = (h << 1).wrapping_add(FASTCDC_GEAR[byte as usize]);
-        if h & FASTCDC_LOOSE_MASK == 0 {
+        if h & LOOSE == 0 {
             return i + 1;
         }
     }
     limit
+}
+
+/// The boundary definition as it is written down: one byte a step.
+#[cfg(test)]
+fn fastcdc_boundary_plain(data: &[u8]) -> usize {
+    fastcdc_boundary_plain_profile::<
+        FASTCDC_MIN_SIZE,
+        FASTCDC_TARGET_SIZE,
+        FASTCDC_MAX_SIZE,
+        FASTCDC_STRICT_MASK,
+        FASTCDC_LOOSE_MASK,
+    >(data)
+}
+
+#[cfg(test)]
+fn fastcdc_256k_boundary_plain(data: &[u8]) -> usize {
+    fastcdc_boundary_plain_profile::<
+        FASTCDC_256K_MIN_SIZE,
+        FASTCDC_256K_TARGET_SIZE,
+        FASTCDC_256K_MAX_SIZE,
+        FASTCDC_256K_STRICT_MASK,
+        FASTCDC_256K_LOOSE_MASK,
+    >(data)
 }
 
 /// A byte that a chunk may end after, wherever the chunk began: the hash of
@@ -289,45 +369,65 @@ struct Match {
     strict: bool,
 }
 
-/// The first byte of a chunk whose hash holds 64 bytes, counted from the
-/// chunk's start. Hashing begins after [`FASTCDC_MIN_SIZE`] bytes.
+/// The first byte of a `fastcdc-v1` chunk whose hash holds 64 bytes, counted
+/// from the chunk's start. Hashing begins after [`FASTCDC_MIN_SIZE`] bytes.
+#[cfg(test)]
 const FIRST_WHOLE_HASH: usize = FASTCDC_MIN_SIZE + GEAR_WINDOW - 1;
 
-/// Chunks `data` with fastcdc-v1 as [`Chunking::cut`] does, with `threads`
-/// threads at work. Unless `ended`, more of the stream comes after `data`,
-/// and only the chunks that are settled are given: each whose end is found
-/// before the end of `data`, or that holds [`FASTCDC_MAX_SIZE`] bytes. What
-/// comes after a chunk's end cannot change where the chunk ends.
-///
-/// Where a chunk ends depends on where it began, so a file's chunks follow
-/// one another. But from a chunk's 64th hashed byte on, its hash holds the
-/// 64 bytes that end there and nothing else, so it is the same wherever the
-/// chunk began. So with several threads, each first finds, in a stretch of
-/// its own, every byte where that hash matches the loose mask, and whether
-/// it matches the strict mask too. Matches are few: one in 512 KiB, on
-/// average. The chunks are then settled one after another from the
-/// matches, and only the first 63 hashed bytes of each chunk are rolled over
-/// here. That gives exactly the chunks that one hash gives, rolled over a
-/// byte at a time.
+/// Chunks `data` with the given content-defined chunking profile, with
+/// `threads` threads at work. Unless `ended`, more of the stream comes after
+/// `data`, and only settled chunks are returned.
 pub(crate) fn chunks_of(data: &[u8], ended: bool, threads: usize) -> Vec<&[u8]> {
+    chunks_of_profile::<
+        FASTCDC_MIN_SIZE,
+        FASTCDC_TARGET_SIZE,
+        FASTCDC_MAX_SIZE,
+        FASTCDC_STRICT_MASK,
+        FASTCDC_LOOSE_MASK,
+    >(data, ended, threads)
+}
+
+pub(crate) fn chunks_of_256k(data: &[u8], ended: bool, threads: usize) -> Vec<&[u8]> {
+    chunks_of_profile::<
+        FASTCDC_256K_MIN_SIZE,
+        FASTCDC_256K_TARGET_SIZE,
+        FASTCDC_256K_MAX_SIZE,
+        FASTCDC_256K_STRICT_MASK,
+        FASTCDC_256K_LOOSE_MASK,
+    >(data, ended, threads)
+}
+
+fn chunks_of_profile<
+    const MIN: usize,
+    const TARGET: usize,
+    const MAX: usize,
+    const STRICT: u64,
+    const LOOSE: u64,
+>(
+    data: &[u8],
+    ended: bool,
+    threads: usize,
+) -> Vec<&[u8]> {
     let matches = if threads > 1 {
-        matches_on_threads(data, threads)
+        matches_on_threads_profile::<MIN, STRICT, LOOSE>(data, threads)
     } else {
         Vec::new()
     };
-    let mut chunks = Vec::with_capacity(data.len() / FASTCDC_TARGET_SIZE + 1);
+    let mut chunks = Vec::with_capacity(data.len() / TARGET + 1);
     let mut start = 0;
     let mut next = 0;
     while start < data.len() {
         let rest = &data[start..];
         let length = if threads > 1 {
-            boundary_from(rest, start, &matches, &mut next)
+            boundary_from_profile::<MIN, TARGET, MAX, STRICT, LOOSE>(
+                rest, start, &matches, &mut next,
+            )
         } else {
-            fastcdc_boundary(rest)
+            fastcdc_boundary_profile::<MIN, TARGET, MAX, STRICT, LOOSE>(rest)
         };
         // A chunk that runs to the end of what is held, and is shorter than
         // the longest, may end further on.
-        if !ended && length == rest.len() && length < FASTCDC_MAX_SIZE {
+        if !ended && length == rest.len() && length < MAX {
             break;
         }
         chunks.push(&rest[..length]);
@@ -343,15 +443,19 @@ pub(crate) fn chunks_of(data: &[u8], ended: bool, threads: usize) -> Vec<&[u8]> 
 /// on it.
 const STRETCHES_FOR_EACH: usize = 8;
 
-/// Every match in `data` from [`FIRST_WHOLE_HASH`] on, in order, found by
+/// Every match in `data` from `MIN + GEAR_WINDOW - 1` on, in order, found by
 /// `threads` threads, which take its stretches one at a time.
-fn matches_on_threads(data: &[u8], threads: usize) -> Vec<Match> {
-    let Some(length) = data.len().checked_sub(FIRST_WHOLE_HASH) else {
+fn matches_on_threads_profile<const MIN: usize, const STRICT: u64, const LOOSE: u64>(
+    data: &[u8],
+    threads: usize,
+) -> Vec<Match> {
+    let first_whole = MIN + GEAR_WINDOW - 1;
+    let Some(length) = data.len().checked_sub(first_whole) else {
         return Vec::new();
     };
     let threads = threads.max(1);
     let each = length.div_ceil(threads * STRETCHES_FOR_EACH).max(1);
-    let stretches: Vec<(usize, usize)> = (FIRST_WHOLE_HASH..data.len())
+    let stretches: Vec<(usize, usize)> = (first_whole..data.len())
         .step_by(each)
         .map(|from| (from, (from + each).min(data.len())))
         .collect();
@@ -360,7 +464,7 @@ fn matches_on_threads(data: &[u8], threads: usize) -> Vec<Match> {
     let work = || {
         let mut found = Vec::new();
         while let Some(&(from, to)) = stretches.get(next.fetch_add(1, Ordering::Relaxed)) {
-            found.push((from, find_matches(data, from, to)));
+            found.push((from, find_matches_profile::<STRICT, LOOSE>(data, from, to)));
         }
         found
     };
@@ -371,9 +475,20 @@ fn matches_on_threads(data: &[u8], threads: usize) -> Vec<Match> {
     found.into_iter().flat_map(|(_, matches)| matches).collect()
 }
 
+#[cfg(test)]
+fn matches_on_threads(data: &[u8], threads: usize) -> Vec<Match> {
+    matches_on_threads_profile::<FASTCDC_MIN_SIZE, FASTCDC_STRICT_MASK, FASTCDC_LOOSE_MASK>(
+        data, threads,
+    )
+}
+
 /// Every match among the bytes `data[from..to]`, in order. `from` is at
 /// least 64, so that each of these bytes has the 63 before it in `data`.
-fn find_matches(data: &[u8], from: usize, to: usize) -> Vec<Match> {
+fn find_matches_profile<const STRICT: u64, const LOOSE: u64>(
+    data: &[u8],
+    from: usize,
+    to: usize,
+) -> Vec<Match> {
     let mut found = Vec::new();
     let mut hash = data[from - GEAR_WINDOW..from]
         .iter()
@@ -385,12 +500,12 @@ fn find_matches(data: &[u8], from: usize, to: usize) -> Vec<Match> {
         for pair in 0..STRIDE / 2 {
             let i = 2 * pair;
             roll_four(&mut hashes, block, i);
-            if any_matches(&hashes, FASTCDC_LOOSE_MASK) {
-                note_four(&mut found, at + i, &hashes);
+            if any_matches(&hashes, LOOSE) {
+                note_four_profile::<STRICT, LOOSE>(&mut found, at + i, &hashes);
             }
             roll_four(&mut hashes, block, i + 1);
-            if any_matches(&hashes, FASTCDC_LOOSE_MASK) {
-                note_four(&mut found, at + i + 1, &hashes);
+            if any_matches(&hashes, LOOSE) {
+                note_four_profile::<STRICT, LOOSE>(&mut found, at + i + 1, &hashes);
             }
         }
         hash = hashes[3];
@@ -398,10 +513,10 @@ fn find_matches(data: &[u8], from: usize, to: usize) -> Vec<Match> {
     }
     for &byte in &data[at..to] {
         hash = roll(hash, byte);
-        if hash & FASTCDC_LOOSE_MASK == 0 {
+        if hash & LOOSE == 0 {
             found.push(Match {
                 at,
-                strict: hash & FASTCDC_STRICT_MASK == 0,
+                strict: hash & STRICT == 0,
             });
         }
         at += 1;
@@ -414,39 +529,48 @@ fn find_matches(data: &[u8], from: usize, to: usize) -> Vec<Match> {
 /// Notes the matches of a block's four hashes, which are at byte `at` of the
 /// first stretch and at the same place in each of the others.
 #[cold]
-fn note_four(found: &mut Vec<Match>, at: usize, hashes: &[u64; 4]) {
+fn note_four_profile<const STRICT: u64, const LOOSE: u64>(
+    found: &mut Vec<Match>,
+    at: usize,
+    hashes: &[u64; 4],
+) {
     for (stretch, &hash) in hashes.iter().enumerate() {
-        if hash & FASTCDC_LOOSE_MASK == 0 {
+        if hash & LOOSE == 0 {
             found.push(Match {
                 at: at + stretch * STRIDE,
-                strict: hash & FASTCDC_STRICT_MASK == 0,
+                strict: hash & STRICT == 0,
             });
         }
     }
 }
 
-/// The length of the next chunk of `rest`, as [`fastcdc_boundary`] gives it,
-/// from the matches that were found ahead. `rest` begins `start` bytes into
-/// the data that `matches` were found in. `next` is the first match that may
-/// lie in this chunk, and is moved on past each one that is behind it.
-fn boundary_from(rest: &[u8], start: usize, matches: &[Match], next: &mut usize) -> usize {
+/// The length of the next chunk of `rest`, as [`fastcdc_boundary_profile`]
+/// gives it, from the matches that were found ahead.
+fn boundary_from_profile<
+    const MIN: usize,
+    const TARGET: usize,
+    const MAX: usize,
+    const STRICT: u64,
+    const LOOSE: u64,
+>(
+    rest: &[u8],
+    start: usize,
+    matches: &[Match],
+    next: &mut usize,
+) -> usize {
     let n = rest.len();
-    if n <= FASTCDC_MIN_SIZE {
+    if n <= MIN {
         return n;
     }
-    let limit = n.min(FASTCDC_MAX_SIZE);
-    let normal = FASTCDC_TARGET_SIZE.min(limit);
+    let limit = n.min(MAX);
+    let normal = TARGET.min(limit);
     // Over the first 63 hashed bytes the hash holds fewer than 64 bytes, so
     // there it depends on where the chunk began, and is rolled here.
-    let whole = FIRST_WHOLE_HASH.min(limit);
+    let whole = (MIN + GEAR_WINDOW - 1).min(limit);
     let mut h: u64 = 0;
-    for (i, &byte) in rest.iter().enumerate().take(whole).skip(FASTCDC_MIN_SIZE) {
+    for (i, &byte) in rest.iter().enumerate().take(whole).skip(MIN) {
         h = roll(h, byte);
-        let mask = if i < normal {
-            FASTCDC_STRICT_MASK
-        } else {
-            FASTCDC_LOOSE_MASK
-        };
+        let mask = if i < normal { STRICT } else { LOOSE };
         if h & mask == 0 {
             return i + 1;
         }
@@ -482,6 +606,16 @@ impl Chunking {
                 let mut offset = 0;
                 while offset < data.len() {
                     let cut = fastcdc_boundary(&data[offset..]);
+                    chunks.push(&data[offset..offset + cut]);
+                    offset += cut;
+                }
+                chunks
+            }
+            Chunking::FastCdc256kV1 => {
+                let mut chunks = Vec::with_capacity(data.len() / FASTCDC_256K_TARGET_SIZE + 1);
+                let mut offset = 0;
+                while offset < data.len() {
+                    let cut = fastcdc_256k_boundary(&data[offset..]);
                     chunks.push(&data[offset..offset + cut]);
                     offset += cut;
                 }
@@ -545,6 +679,7 @@ impl StreamChunker {
     ) -> Result<()> {
         let (longest, room) = match chunking {
             Chunking::FastCdcV1 => (FASTCDC_MAX_SIZE, room.max(FASTCDC_MAX_SIZE)),
+            Chunking::FastCdc256kV1 => (FASTCDC_256K_MAX_SIZE, room.max(FASTCDC_256K_MAX_SIZE)),
             Chunking::Fixed(size) => {
                 let size = size.get() as usize;
                 let most = size.saturating_mul(FIXED_CHUNKS_AT_A_TIME);
@@ -581,6 +716,7 @@ impl StreamChunker {
                 }
                 let cut = match chunking {
                     Chunking::FastCdcV1 => fastcdc_boundary(rest),
+                    Chunking::FastCdc256kV1 => fastcdc_256k_boundary(rest),
                     Chunking::Fixed(_) => rest.len().min(longest),
                 };
                 chunks.push(&rest[..cut]);
@@ -665,6 +801,80 @@ mod tests {
             FASTCDC_LOOSE_MASK,
             "the loose mask must be a subset of the strict mask"
         );
+        assert_eq!(FASTCDC_256K_MIN_SIZE, 64 * 1024);
+        assert_eq!(FASTCDC_256K_TARGET_SIZE, 256 * 1024);
+        assert_eq!(FASTCDC_256K_MAX_SIZE, 2048 * 1024);
+        assert_eq!(FASTCDC_256K_STRICT_MASK, all_ones << 44);
+        assert_eq!(FASTCDC_256K_LOOSE_MASK, all_ones << 48);
+        assert_eq!(FASTCDC_256K_STRICT_MASK.count_ones(), 20);
+        assert_eq!(FASTCDC_256K_LOOSE_MASK.count_ones(), 16);
+        assert_eq!(
+            FASTCDC_256K_STRICT_MASK & FASTCDC_256K_LOOSE_MASK,
+            FASTCDC_256K_LOOSE_MASK
+        );
+    }
+
+    #[test]
+    fn fastcdc_256k_profile_matches_plain_threads_and_streaming() {
+        let corpus = corpus_bytes("scionic-fastcdc-256k-v1:test:parity", 6 << 20);
+        // Fast boundary matches plain one-byte definition everywhere.
+        for start in (0..corpus.len() - FASTCDC_256K_MAX_SIZE).step_by(65_537) {
+            let slice = &corpus[start..];
+            assert_eq!(
+                fastcdc_256k_boundary(slice),
+                fastcdc_256k_boundary_plain(slice)
+            );
+        }
+        // Multi-threaded chunking matches single-threaded cutting for both ended=true/false.
+        let single = Chunking::FastCdc256kV1.cut(&corpus);
+        assert!(single.len() >= 12);
+        let mean = corpus.len() / single.len();
+        assert!(
+            (128 << 10..=512 << 10).contains(&mean),
+            "256k mean chunk size {mean} outside [128 KiB, 512 KiB]"
+        );
+        for (i, chunk) in single.iter().enumerate() {
+            if i + 1 < single.len() {
+                assert!(chunk.len() > FASTCDC_256K_MIN_SIZE);
+            }
+            assert!(chunk.len() <= FASTCDC_256K_MAX_SIZE);
+        }
+        for threads in [1, 2, 4, 7] {
+            assert_eq!(chunks_of_256k(&corpus, true, threads), single);
+            assert_eq!(
+                chunks_of_256k(&corpus[..3 << 20], false, threads),
+                chunks_of_256k(&corpus[..3 << 20], false, 1)
+            );
+        }
+        // Streaming chunker matches slice cutting.
+        let mut chunker = StreamChunker::new();
+        let mut streamed = Vec::new();
+        let mut reader = StutterReader {
+            data: corpus.clone(),
+            offset: 0,
+            step: 32 * 1024 + 13,
+        };
+        chunker
+            .cut(
+                Chunking::FastCdc256kV1,
+                2 * FASTCDC_256K_MAX_SIZE,
+                |buf| Ok(reader.read(buf).unwrap()),
+                |chunks| {
+                    streamed.extend(chunks.iter().map(|c| c.to_vec()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let expected: Vec<Vec<u8>> = single.iter().map(|c| c.to_vec()).collect();
+        assert_eq!(streamed, expected);
+        // Constant zeros hit forced cut at 2 MiB: 5 MiB -> 2 + 2 + 1 MiB.
+        let zeros = vec![0_u8; 5 << 20];
+        let cuts: Vec<usize> = Chunking::FastCdc256kV1
+            .cut(&zeros)
+            .iter()
+            .map(|c| c.len())
+            .collect();
+        assert_eq!(cuts, [2 << 20, 2 << 20, 1 << 20]);
     }
 
     #[test]

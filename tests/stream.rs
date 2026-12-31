@@ -3,14 +3,14 @@
 mod support;
 
 use scionic_merkletree::{
-    fetch, lookup, record_of, serve, verify, Builder, Entry, Error, ExtraData, HashAlg,
-    MemoryStore, Peer, Remote, Request, Result, Root, StreamPeer, MAX_RECORD_BYTES,
-    MAX_REQUEST_BYTES, REQUESTS_AHEAD_BYTES,
+    lookup, record_of, serve, Builder, Entry, Error, ExtraData, HashAlg, MemoryStore, Peer,
+    Request, Result, Root, StreamPeer, MAX_RECORD_BYTES, MAX_REQUEST_BYTES, REQUESTS_AHEAD_BYTES,
 };
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use support::{
-    bytes, contents, pipe, sample_tree, sample_tree_with_hash, small_chunks, PipeReader, PipeWriter,
+    bytes, contents, fetch_fixed, open_remote_fixed, pipe, sample_tree, sample_tree_with_hash,
+    small_chunks, verify_fixed, PipeReader, PipeWriter,
 };
 
 /// Counts what a client sends between one flush and the next.
@@ -81,10 +81,10 @@ fn a_tree_is_fetched_over_a_connection() {
     ] {
         let dest = MemoryStore::new();
         let (summary, served, _) = connected(&source, to_server, to_client, |peer| {
-            fetch(&dest, &root, peer)
+            fetch_fixed(&dest, &root, peer)
         });
         served.unwrap();
-        assert_eq!(summary.unwrap(), verify(&dest, &root).unwrap());
+        assert_eq!(summary.unwrap(), verify_fixed(&dest, &root).unwrap());
         assert_eq!(contents(&dest), contents(&source));
     }
 }
@@ -94,7 +94,7 @@ fn parts_of_a_tree_are_read_over_a_connection() {
     let (_temp, source, root) = sample_tree("stream-parts");
     let content = bytes("model", 1_000);
     let ((), served, _) = connected(&source, REQUESTS_AHEAD_BYTES, 7, |peer| {
-        let mut remote = Remote::open(peer, &root).unwrap();
+        let mut remote = open_remote_fixed(peer, &root).unwrap();
         assert_eq!(remote.record(), &record_of(&source, &root).unwrap());
         let model = remote.lookup("weights/model.bin").unwrap().unwrap();
         assert_eq!(
@@ -136,7 +136,7 @@ fn requests_are_sent_ahead_of_their_answers_and_never_too_far() {
     // further ahead would wait for the server, which waits for the client.
     let dest = MemoryStore::new();
     let (summary, served, flights) = connected(&source, REQUESTS_AHEAD_BYTES, 1, |peer| {
-        fetch(&dest, &root, peer)
+        fetch_fixed(&dest, &root, peer)
     });
     served.unwrap();
     summary.unwrap();
@@ -192,22 +192,47 @@ fn an_answer_is_its_frames_and_then_a_length_of_zero() {
     .concat();
     assert_eq!(answers, expected);
 
-    // A request that is malformed ends the serving, and so does one that is
-    // empty, one that is too long, and one that the stream ends inside.
-    let too_long = vec![0x33; MAX_REQUEST_BYTES + 1];
-    for bad in [
+    // An unknown request tag within MAX_REQUEST_BYTES is answered with
+    // Refusal::NotSupported and leaves the connection open for further requests.
+    let unknown_and_record = [
         framed(&[0x3a, 1, 2]),
+        framed(&vec![0xff; MAX_REQUEST_BYTES]),
+        framed(&Request::Record(root).encode()),
+    ]
+    .concat();
+    let (result, answers) = served(&source, &unknown_and_record);
+    result.unwrap();
+    assert_eq!(
+        answers,
+        [
+            framed(&[0x27, 3]),
+            vec![0, 0, 0, 0],
+            framed(&[0x27, 3]),
+            vec![0, 0, 0, 0],
+            framed(&record),
+            vec![0, 0, 0, 0],
+        ]
+        .concat()
+    );
+
+    // A known request that is malformed ends the serving, and so does one that
+    // is empty, one that is too long, and one that the stream ends inside.
+    let too_long = vec![0x33; MAX_REQUEST_BYTES + 1];
+    let unknown_too_long = vec![0x3a; MAX_REQUEST_BYTES + 1];
+    for bad in [
         framed(&[0x30; 32]),
+        framed(&[0x30, 0x1e, 0]),
         framed(&[]),
         framed(&too_long),
+        framed(&unknown_too_long),
         framed(&Request::Record(root).encode())[..20].to_vec(),
     ] {
         let (result, answers) = served(&source, &bad);
         assert!(result.is_err(), "{bad:?}");
         assert!(answers.is_empty());
     }
-    // What came before it is answered.
-    let requests = [framed(&Request::Record(root).encode()), framed(&[0x3a])].concat();
+    // What came before a fatal request is answered.
+    let requests = [framed(&Request::Record(root).encode()), framed(&[0x30])].concat();
     let (result, answers) = served(&source, &requests);
     assert!(matches!(result, Err(Error::InvalidData { .. })));
     assert_eq!(answers, [framed(&record), vec![0, 0, 0, 0]].concat());
@@ -260,15 +285,15 @@ fn a_sha3_512_tree_is_fetched_and_read_over_a_connection() {
     let (_temp, source, root) = sample_tree_with_hash("stream-sha3", HashAlg::Sha3_512);
     let dest = MemoryStore::new();
     let (summary, served, _) = connected(&source, REQUESTS_AHEAD_BYTES, 7, |peer| {
-        fetch(&dest, &root, peer)
+        fetch_fixed(&dest, &root, peer)
     });
     served.unwrap();
-    assert_eq!(summary.unwrap(), verify(&dest, &root).unwrap());
+    assert_eq!(summary.unwrap(), verify_fixed(&dest, &root).unwrap());
     assert_eq!(contents(&dest), contents(&source));
 
     let content = bytes("model", 1_000);
     let ((), served, _) = connected(&source, REQUESTS_AHEAD_BYTES, 7, |peer| {
-        let mut remote = Remote::open(peer, &root).unwrap();
+        let mut remote = open_remote_fixed(peer, &root).unwrap();
         let model = remote.lookup("weights/model.bin").unwrap().unwrap();
         let mut out = Vec::new();
         remote.read(&model.target(), 100, 333, &mut out).unwrap();

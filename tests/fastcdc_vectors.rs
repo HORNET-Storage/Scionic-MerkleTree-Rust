@@ -21,16 +21,16 @@ use std::path::Path;
 use support::bytes as corpus_bytes;
 use support::json::Json;
 
-fn manifest() -> Json {
+fn load_manifest(dir: &str, expected_spec: &str) -> Json {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("spec")
-        .join("fastcdc-vectors")
+        .join(dir)
         .join("manifest.json");
     let manifest = Json::parse(&std::fs::read(&path).unwrap());
-    assert_eq!(manifest.get("spec").text(), "fastcdc-v1");
+    assert_eq!(manifest.get("spec").text(), expected_spec);
     assert!(
         manifest.get("cases").items().len() >= 11,
-        "the manifest lists too few cases"
+        "{dir}: the manifest lists too few cases"
     );
     manifest
 }
@@ -81,9 +81,8 @@ fn input_of(case: &Json, cases: &[Json]) -> Vec<u8> {
     }
 }
 
-#[test]
-fn every_case_is_chunked_where_the_manifest_says() {
-    let manifest = manifest();
+fn check_manifest_cases(dir: &str, expected_spec: &str, chunking: Chunking) {
+    let manifest = load_manifest(dir, expected_spec);
     let cases = manifest.get("cases").items();
     for case in cases {
         let name = case.get("name").text();
@@ -91,7 +90,7 @@ fn every_case_is_chunked_where_the_manifest_says() {
         assert_eq!(
             data.len(),
             number(case.get("length")),
-            "{name}: input length"
+            "{dir}/{name}: input length"
         );
         let expected_ends: Vec<usize> = case.get("boundaries").items().iter().map(number).collect();
         let expected_hashes: Vec<&str> = case
@@ -105,23 +104,23 @@ fn every_case_is_chunked_where_the_manifest_says() {
         let mut end = 0;
         let mut ends = Vec::new();
         let mut hashes = Vec::new();
-        for chunk in Chunking::FastCdcV1.cut(&data) {
+        for chunk in chunking.cut(&data) {
             end += chunk.len();
             ends.push(end);
             hashes.push(Hash::of(HashAlg::Sha256, chunk).to_hex());
         }
-        assert_eq!(ends, expected_ends, "{name}: where the chunks end");
-        assert_eq!(hashes, expected_hashes, "{name}: the chunks' hashes");
+        assert_eq!(ends, expected_ends, "{dir}/{name}: where the chunks end");
+        assert_eq!(hashes, expected_hashes, "{dir}/{name}: the chunks' hashes");
 
         // Cut as a stream, by the builder: the file's list names the same
         // chunks, in the same order, with the same lengths.
         let store = MemoryStore::new();
-        let file = Builder::new(&store, Chunking::FastCdcV1)
+        let file = Builder::new(&store, chunking)
             .file_from_bytes(&data)
             .unwrap();
         let list = file_of(&store, &file).unwrap();
         let listed: Vec<String> = list.items().iter().map(|item| item.hash.to_hex()).collect();
-        assert_eq!(listed, expected_hashes, "{name}: the file's list");
+        assert_eq!(listed, expected_hashes, "{dir}/{name}: the file's list");
         let mut end = 0;
         let listed_ends: Vec<usize> = list
             .items()
@@ -133,25 +132,25 @@ fn every_case_is_chunked_where_the_manifest_says() {
             .collect();
         assert_eq!(
             listed_ends, expected_ends,
-            "{name}: the lengths in the file's list"
+            "{dir}/{name}: the lengths in the file's list"
         );
-        list.check_chunking(Chunking::FastCdcV1).unwrap();
+        list.check_chunking(chunking).unwrap();
         // And so the file has the hash that the manifest gives it.
-        assert_eq!(file.size, data.len() as u64, "{name}: the file's size");
+        assert_eq!(
+            file.size,
+            data.len() as u64,
+            "{dir}/{name}: the file's size"
+        );
         assert_eq!(
             file.hash.to_hex(),
             case.get("file_hash").text(),
-            "{name}: the file's hash"
+            "{dir}/{name}: the file's hash"
         );
     }
 }
 
-/// A case that edits another one must share with it exactly the chunks the
-/// manifest says it shares. What the base has is worked out here by chunking
-/// the base again, and not taken from the manifest.
-#[test]
-fn an_edit_changes_only_the_chunks_around_it() {
-    let manifest = manifest();
+fn check_manifest_edits(dir: &str, expected_spec: &str, chunking: Chunking) {
+    let manifest = load_manifest(dir, expected_spec);
     let cases = manifest.get("cases").items();
     let mut edits = 0;
     for case in cases {
@@ -161,7 +160,7 @@ fn an_edit_changes_only_the_chunks_around_it() {
         edits += 1;
         let name = case.get("name").text();
         let base = input_of(case_named(cases, case.get("base").text()), cases);
-        let in_base: BTreeSet<Hash> = Chunking::FastCdcV1
+        let in_base: BTreeSet<Hash> = chunking
             .cut(&base)
             .iter()
             .map(|chunk| Hash::of(HashAlg::Sha256, chunk))
@@ -173,17 +172,40 @@ fn an_edit_changes_only_the_chunks_around_it() {
             .map(|flag| *flag == Json::Bool(true))
             .collect();
         let edited = input_of(case, cases);
-        let shared: Vec<bool> = Chunking::FastCdcV1
+        let shared: Vec<bool> = chunking
             .cut(&edited)
             .iter()
             .map(|chunk| in_base.contains(&Hash::of(HashAlg::Sha256, chunk)))
             .collect();
         assert_eq!(
             shared, expected,
-            "{name}: which chunks are shared with the base"
+            "{dir}/{name}: which chunks are shared with the base"
         );
         let new = shared.iter().filter(|shared| !**shared).count();
-        assert!((1..=4).contains(&new), "{name}: {new} new chunks");
+        assert!((1..=4).contains(&new), "{dir}/{name}: {new} new chunks");
     }
-    assert!(edits >= 4, "the manifest lists too few edits");
+    assert!(edits >= 4, "{dir}: the manifest lists too few edits");
+}
+
+#[test]
+fn every_case_is_chunked_where_the_manifest_says() {
+    check_manifest_cases("fastcdc-vectors", "fastcdc-v1", Chunking::FastCdcV1);
+    check_manifest_cases(
+        "fastcdc-256k-vectors",
+        "fastcdc-256k-v1",
+        Chunking::FastCdc256kV1,
+    );
+}
+
+/// A case that edits another one must share with it exactly the chunks the
+/// manifest says it shares. What the base has is worked out here by chunking
+/// the base again, and not taken from the manifest.
+#[test]
+fn an_edit_changes_only_the_chunks_around_it() {
+    check_manifest_edits("fastcdc-vectors", "fastcdc-v1", Chunking::FastCdcV1);
+    check_manifest_edits(
+        "fastcdc-256k-vectors",
+        "fastcdc-256k-v1",
+        Chunking::FastCdc256kV1,
+    );
 }

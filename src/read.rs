@@ -75,6 +75,22 @@ pub fn read_file(store: &dyn Store, file: &Target, out: &mut dyn Write) -> Resul
 
 /// A file's bytes, in memory.
 pub fn read_file_to_vec(store: &dyn Store, file: &Target) -> Result<Vec<u8>> {
+    read_file_to_vec_within(store, file, u64::MAX)
+}
+
+/// A file's bytes in memory, refusing any file larger than `max_bytes`.
+pub fn read_file_to_vec_within(
+    store: &dyn Store,
+    file: &Target,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    if file.size > max_bytes {
+        return Err(Error::LimitExceeded {
+            what: "a file read into memory",
+            limit: max_bytes,
+            requested: file.size,
+        });
+    }
     let size = usize::try_from(file.size).map_err(|_| Error::SizeOverflow {
         field: "a file read into memory",
     })?;

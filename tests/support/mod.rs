@@ -4,8 +4,9 @@ pub mod json;
 pub mod oracle;
 
 use scionic_merkletree::{
-    BuildOptions, Chunking, Error, Hash, HashAlg, MemoryStore, Peer, Responder, Result, Root,
-    Store, Stored,
+    fetch_with, import_with, verify_with, BuildOptions, Chunking, Error, Hash, HashAlg, Intake,
+    IntakeOptions, MemoryStore, Peer, Remote, Responder, Result, Root, Store, Stored, Summary,
+    VerifyOptions,
 };
 use std::collections::VecDeque;
 use std::fs;
@@ -77,6 +78,34 @@ pub fn small_chunks() -> Chunking {
 
 pub fn small_options() -> BuildOptions {
     BuildOptions::new().chunking(small_chunks())
+}
+
+pub fn fixed_intake_options() -> IntakeOptions {
+    IntakeOptions::new().allow_fixed_chunking(true)
+}
+
+pub fn fixed_verify_options() -> VerifyOptions {
+    VerifyOptions::new().allow_fixed_chunking(true)
+}
+
+pub fn verify_fixed(store: &dyn Store, root: &Root) -> Result<Summary> {
+    verify_with(store, root, fixed_verify_options())
+}
+
+pub fn fetch_fixed(store: &dyn Store, root: &Root, peer: &mut dyn Peer) -> Result<Summary> {
+    fetch_with(store, root, peer, fixed_intake_options())
+}
+
+pub fn import_fixed(store: &dyn Store, root: &Root, input: &mut dyn io::Read) -> Result<Summary> {
+    import_with(store, root, input, fixed_intake_options())
+}
+
+pub fn open_remote_fixed<'p>(peer: &'p mut dyn Peer, root: &Root) -> Result<Remote<'p>> {
+    Remote::open_with(peer, root, fixed_intake_options())
+}
+
+pub fn intake_fixed(store: &dyn Store, root: Root) -> Result<Intake<'_>> {
+    Intake::with_options(store, root, fixed_intake_options())
 }
 
 /// A folder with files of several sizes, a folder inside a folder, an empty
