@@ -287,8 +287,12 @@ impl<'s> Builder<'s> {
     }
 
     /// Keeps the folder with these entries, and says what it is. The entries
-    /// may come in any order. Two entries with one name are an error.
+    /// may come in any order. Two entries with one name are an error, and so
+    /// is an entry that carries a reserved `scionic.*` name.
     pub fn folder(&mut self, mut entries: Vec<Entry>) -> Result<Target> {
+        for entry in &entries {
+            entry.extra().check_no_reserved()?;
+        }
         entries.sort_by(|left, right| left.name().as_bytes().cmp(right.name().as_bytes()));
         let list = FolderList::new(self.alg, entries)?;
         if !self.store.has(Stored::FolderList, list.hash())? {

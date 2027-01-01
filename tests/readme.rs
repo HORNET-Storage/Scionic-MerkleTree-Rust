@@ -76,6 +76,33 @@ fn every_file_the_readme_points_to_is_there() {
     assert!(links >= 10, "the README points into the repository");
 }
 
+/// A place in the README that its table of contents names is there. A heading's
+/// anchor is its title in lower case, with a hyphen for each space, and nothing
+/// but letters, digits and hyphens.
+#[test]
+fn every_place_the_readme_names_is_there() {
+    let anchors: Vec<String> = README
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .map(|line| {
+            line.trim_start_matches('#')
+                .trim()
+                .to_lowercase()
+                .chars()
+                .filter(|letter| letter.is_ascii_alphanumeric() || matches!(letter, ' ' | '-'))
+                .map(|letter| if letter == ' ' { '-' } else { letter })
+                .collect()
+        })
+        .collect();
+    for after in README.split("](#").skip(1) {
+        let anchor = after.split(')').next().unwrap_or_default();
+        assert!(
+            anchors.iter().any(|place| place == anchor),
+            "the README names a place that is not there: #{anchor}"
+        );
+    }
+}
+
 /// The README's three pictures are its author's own, and stay through every
 /// rewrite of the text around them: the one under the opening, and the two
 /// that have a heading each. Which picture stands there is the author's to

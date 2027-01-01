@@ -26,14 +26,14 @@ Scionic Merkle Trees maintain the advantages of IPFS Merkle DAGs with the slim M
   - [What Else It Does](#what-else-it-does)
   - [Stores](#stores)
   - [Words Used in the API](#words-used-in-the-api)
-  - [Performance](#performance)
+  - [Performance (v2.5.6 Baseline on Windows)](#performance-v256-baseline-on-windows)
   - [Security](#security)
   - [Known Limitations](#known-limitations)
   - [Specification and Test Vectors](#specification-and-test-vectors)
   - [Other Implementations](#other-implementations)
   - [Development](#development)
   - [License](#license)
-  - [Benchmark: Go, Rust and Swift](#benchmark-go-rust-and-swift)
+  - [Benchmark: Go, Rust and Swift (v2.5.6 Baseline)](#benchmark-go-rust-and-swift-v256-baseline)
 
 ## Scionic Merkle Trees: The Best of Both Worlds
 

@@ -683,6 +683,22 @@ impl<'s> Intake<'s> {
     fn drain(&mut self) -> Result<()> {
         let alg = self.root.alg();
         while let Some(target) = self.pending.pop() {
+            if let Some(record) = &self.record {
+                let stored = match target.kind {
+                    Kind::Folder => Stored::FolderList,
+                    Kind::File => Stored::FileList,
+                };
+                if let Some(size) = self.store.size(stored, &target.hash)? {
+                    let recorded = record.totals().list_bytes;
+                    if size > recorded {
+                        return Err(Error::TotalsMismatch {
+                            field: "list bytes",
+                            recorded,
+                            counted: self.counted.list_bytes.saturating_add(size),
+                        });
+                    }
+                }
+            }
             match target.kind {
                 Kind::Folder => {
                     let held = self.store.get(Stored::FolderList, &target.hash)?;

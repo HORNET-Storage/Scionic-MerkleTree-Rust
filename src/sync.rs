@@ -682,15 +682,15 @@ pub fn fetch_file_with(
     }
 
     // 1. Obtain and verify the FileList from the store or peer.
-    let list = match load_file(store, file) {
+    let (list, fetched) = match load_file(store, file) {
         Ok(Some(list)) => {
             list.check_chunking(chunking)?;
-            list
+            (list, None)
         }
-        Ok(None) => fetch_file_list(store, file, chunking, peer)?,
+        Ok(None) => fetch_file_list(file, chunking, peer)?,
         Err(Error::Corrupt { .. }) => {
             store.remove(Stored::FileList, &file.hash)?;
-            fetch_file_list(store, file, chunking, peer)?
+            fetch_file_list(file, chunking, peer)?
         }
         Err(error) => return Err(error),
     };
@@ -728,6 +728,11 @@ pub fn fetch_file_with(
                 }
             },
         }
+    }
+
+    // The list has passed its last check, so now it may be kept.
+    if let Some(frame) = fetched {
+        store.put(Stored::FileList, &file.hash, &frame[1..])?;
     }
 
     // 3. Fetch missing chunks in pipelined contiguous ranges, verifying every
@@ -837,12 +842,13 @@ pub fn fetch_file_with(
     Ok(list)
 }
 
+/// Asks for a file's list. It is not kept here: [`fetch_file_with`] still has
+/// to hold it against itself and against the chunks that are held.
 fn fetch_file_list(
-    store: &dyn Store,
     file: &Target,
     chunking: Chunking,
     peer: &mut dyn Peer,
-) -> Result<FileList> {
+) -> Result<(FileList, Option<Vec<u8>>)> {
     let most = chunking.count_bounds(file.size).1.min(MAX_LIST_ITEMS);
     let limit = usize::try_from(most)
         .unwrap_or(usize::MAX)
@@ -867,8 +873,7 @@ fn fetch_file_list(
         });
     }
     list.check_chunking(chunking)?;
-    store.put(Stored::FileList, &file.hash, body)?;
-    Ok(list)
+    Ok((list, Some(frame)))
 }
 
 /// A branch of a folder's entries, as a peer showed it and as it was checked.
@@ -1481,7 +1486,8 @@ fn verify_stream_bundle_footer(
         let digest = &raw[1..1 + dlen];
         let frame_offset = u64::from_be_bytes(raw[1 + dlen..1 + dlen + 8].try_into().unwrap());
         let frame_len = u32::from_be_bytes(raw[1 + dlen + 8..1 + dlen + 12].try_into().unwrap());
-        validate_frame_bounds(alg, frames_end, tag, frame_offset, frame_len)?;
+        let list_bytes = summary.record.totals().list_bytes;
+        validate_frame_bounds(alg, frames_end, list_bytes, tag, frame_offset, frame_len)?;
         if idx == 0 {
             if tag != FRAME_RECORD
                 || frame_offset != BUNDLE_MAGIC.len() as u64

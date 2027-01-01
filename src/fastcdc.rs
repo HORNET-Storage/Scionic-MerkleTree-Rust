@@ -408,19 +408,21 @@ fn chunks_of_profile<
     ended: bool,
     threads: usize,
 ) -> Vec<&[u8]> {
+    // Bytes that somebody chose so that they match everywhere are cut in
+    // order instead, which holds no matches at all.
     let matches = if threads > 1 {
         matches_on_threads_profile::<MIN, STRICT, LOOSE>(data, threads)
     } else {
-        Vec::new()
+        None
     };
     let mut chunks = Vec::with_capacity(data.len() / TARGET + 1);
     let mut start = 0;
     let mut next = 0;
     while start < data.len() {
         let rest = &data[start..];
-        let length = if threads > 1 {
+        let length = if let Some(matches) = &matches {
             boundary_from_profile::<MIN, TARGET, MAX, STRICT, LOOSE>(
-                rest, start, &matches, &mut next,
+                rest, start, matches, &mut next,
             )
         } else {
             fastcdc_boundary_profile::<MIN, TARGET, MAX, STRICT, LOOSE>(rest)
@@ -443,15 +445,23 @@ fn chunks_of_profile<
 /// on it.
 const STRETCHES_FOR_EACH: usize = 8;
 
+/// How many matches a stretch of `bytes` bytes may give before the search is
+/// given up: sixteen times what the loosest mask of any profile gives on
+/// average, and some more for a short stretch.
+const fn most_matches(bytes: usize) -> usize {
+    bytes / 4096 + 1024
+}
+
 /// Every match in `data` from `MIN + GEAR_WINDOW - 1` on, in order, found by
-/// `threads` threads, which take its stretches one at a time.
+/// `threads` threads, which take its stretches one at a time. `None` where a
+/// stretch gives more than [`most_matches`].
 fn matches_on_threads_profile<const MIN: usize, const STRICT: u64, const LOOSE: u64>(
     data: &[u8],
     threads: usize,
-) -> Vec<Match> {
+) -> Option<Vec<Match>> {
     let first_whole = MIN + GEAR_WINDOW - 1;
     let Some(length) = data.len().checked_sub(first_whole) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let threads = threads.max(1);
     let each = length.div_ceil(threads * STRETCHES_FOR_EACH).max(1);
@@ -461,18 +471,30 @@ fn matches_on_threads_profile<const MIN: usize, const STRICT: u64, const LOOSE: 
         .collect();
     // Each thread takes the next stretch that no thread has taken.
     let next = AtomicUsize::new(0);
+    let given_up = AtomicUsize::new(0);
     let work = || {
         let mut found = Vec::new();
-        while let Some(&(from, to)) = stretches.get(next.fetch_add(1, Ordering::Relaxed)) {
-            found.push((from, find_matches_profile::<STRICT, LOOSE>(data, from, to)));
+        while given_up.load(Ordering::Relaxed) == 0 {
+            let Some(&(from, to)) = stretches.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            match find_matches_profile::<STRICT, LOOSE>(data, from, to) {
+                Some(matches) => found.push((from, matches)),
+                None => {
+                    given_up.store(1, Ordering::Relaxed);
+                }
+            }
         }
         found
     };
     let threads = threads.min(stretches.len());
     let mut found: Vec<(usize, Vec<Match>)> =
         on_threads(threads, &work).into_iter().flatten().collect();
+    if given_up.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
     found.sort_unstable_by_key(|(from, _)| *from);
-    found.into_iter().flat_map(|(_, matches)| matches).collect()
+    Some(found.into_iter().flat_map(|(_, matches)| matches).collect())
 }
 
 #[cfg(test)]
@@ -480,6 +502,7 @@ fn matches_on_threads(data: &[u8], threads: usize) -> Vec<Match> {
     matches_on_threads_profile::<FASTCDC_MIN_SIZE, FASTCDC_STRICT_MASK, FASTCDC_LOOSE_MASK>(
         data, threads,
     )
+    .expect("no stretch of the test's bytes gives too many matches")
 }
 
 /// Every match among the bytes `data[from..to]`, in order. `from` is at
@@ -488,7 +511,8 @@ fn find_matches_profile<const STRICT: u64, const LOOSE: u64>(
     data: &[u8],
     from: usize,
     to: usize,
-) -> Vec<Match> {
+) -> Option<Vec<Match>> {
+    let most = most_matches(to - from);
     let mut found = Vec::new();
     let mut hash = data[from - GEAR_WINDOW..from]
         .iter()
@@ -508,6 +532,9 @@ fn find_matches_profile<const STRICT: u64, const LOOSE: u64>(
                 note_four_profile::<STRICT, LOOSE>(&mut found, at + i + 1, &hashes);
             }
         }
+        if found.len() > most {
+            return None;
+        }
         hash = hashes[3];
         at += 4 * STRIDE;
     }
@@ -518,12 +545,15 @@ fn find_matches_profile<const STRICT: u64, const LOOSE: u64>(
                 at,
                 strict: hash & STRICT == 0,
             });
+            if found.len() > most {
+                return None;
+            }
         }
         at += 1;
     }
     // The four stretches of a block give their matches side by side.
     found.sort_unstable_by_key(|found| found.at);
-    found
+    Some(found)
 }
 
 /// Notes the matches of a block's four hashes, which are at byte `at` of the
@@ -1219,5 +1249,30 @@ mod tests {
         assert!(Chunking::fixed(0).is_err());
         assert!(Chunking::fixed(FASTCDC_MAX_SIZE as u32).is_ok());
         assert!(Chunking::fixed(FASTCDC_MAX_SIZE as u32 + 1).is_err());
+    }
+
+    #[test]
+    fn dense_matches_give_up_threaded_search_and_match_single_threaded() {
+        // Each of the 4 * 8 stretches gets 2,048 bytes (> most_matches(2048) = 1024).
+        let data = vec![0x5a_u8; FASTCDC_256K_MIN_SIZE + 65_536];
+        assert!(
+            matches_on_threads_profile::<FASTCDC_256K_MIN_SIZE, 0, 0>(&data, 4).is_none(),
+            "a stretch matching at every byte must abort threaded match collection"
+        );
+        let multi = chunks_of_profile::<
+            FASTCDC_256K_MIN_SIZE,
+            FASTCDC_256K_TARGET_SIZE,
+            FASTCDC_256K_MAX_SIZE,
+            0,
+            0,
+        >(&data, true, 4);
+        let single = chunks_of_profile::<
+            FASTCDC_256K_MIN_SIZE,
+            FASTCDC_256K_TARGET_SIZE,
+            FASTCDC_256K_MAX_SIZE,
+            0,
+            0,
+        >(&data, true, 1);
+        assert_eq!(multi, single);
     }
 }

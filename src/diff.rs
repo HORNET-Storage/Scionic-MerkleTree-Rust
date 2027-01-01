@@ -213,63 +213,86 @@ fn find_changes(store: &dyn Store, old: &Root, new: &Root, most: usize) -> Resul
     let mut change_bytes = 0_u64;
     let mut pair_cache: HashMap<(Target, Target), Rc<PairDiff>> = HashMap::new();
     let mut pair_cache_bytes = 0_u64;
-    let mut pending: Vec<(Target, Target, String, usize)> =
-        vec![(old_top, new_top, String::new(), 1)];
-    while let Some((old_folder, new_folder, prefix, depth)) = pending.pop() {
-        if changes.len() > most {
-            return Err(too_many(most, changes.len()));
-        }
-        if depth > MAX_FOLDER_DEPTH {
-            return Err(Error::TooDeep {
-                limit: MAX_FOLDER_DEPTH,
-            });
-        }
-        let key = (old_folder, new_folder);
-        let pair = if let Some(cached) = pair_cache.get(&key) {
-            Rc::clone(cached)
-        } else {
-            let computed = Rc::new(diff_folder_pair(store, &old_folder, &new_folder)?);
-            let next_cache = pair_cache_bytes.saturating_add(computed.approx_bytes.max(128));
-            if next_cache <= MAX_PAIR_CACHE_BYTES {
-                pair_cache_bytes = next_cache;
-                pair_cache.insert(key, Rc::clone(&computed));
-            }
-            computed
-        };
-        for item in &pair.local {
-            let path = format!("{prefix}{}", item.name());
-            change_bytes = change_bytes
-                .saturating_add(path.len() as u64)
-                .saturating_add(item.entry_bytes());
-            if change_bytes > MAX_DIFF_BYTES {
-                return Err(too_many_bytes(change_bytes));
-            }
-            match item {
-                LocalChange::Added(entry) => changes.push(Change::Added {
-                    path,
-                    entry: entry.clone(),
-                }),
-                LocalChange::Removed(entry) => changes.push(Change::Removed {
-                    path,
-                    entry: entry.clone(),
-                }),
-                LocalChange::Changed(old_entry, new_entry) => changes.push(Change::Changed {
-                    path,
-                    old: old_entry.clone(),
-                    new: new_entry.clone(),
-                }),
-            }
+    // The pairs on the way down to the one that is compared, each with how
+    // many of its subfolders were entered and how long the path to it is. Only
+    // one path is held, however many subfolders are still to come.
+    let mut way: Vec<(Rc<PairDiff>, usize, usize)> = Vec::new();
+    let mut path = String::new();
+    let mut next = Some((old_top, new_top));
+    loop {
+        if let Some((old_folder, new_folder)) = next.take() {
             if changes.len() > most {
                 return Err(too_many(most, changes.len()));
             }
+            if way.len() >= MAX_FOLDER_DEPTH {
+                return Err(Error::TooDeep {
+                    limit: MAX_FOLDER_DEPTH,
+                });
+            }
+            let key = (old_folder, new_folder);
+            let pair = if let Some(cached) = pair_cache.get(&key) {
+                Rc::clone(cached)
+            } else {
+                let computed = Rc::new(diff_folder_pair(store, &old_folder, &new_folder)?);
+                let bytes = computed.approx_bytes.max(128);
+                if bytes <= MAX_PAIR_CACHE_BYTES {
+                    if pair_cache_bytes + bytes > MAX_PAIR_CACHE_BYTES {
+                        // Full: what was kept makes room, so that a pair that
+                        // comes again from here on is read once more, not each
+                        // time.
+                        pair_cache.clear();
+                        pair_cache_bytes = 0;
+                    }
+                    pair_cache_bytes += bytes;
+                    pair_cache.insert(key, Rc::clone(&computed));
+                }
+                computed
+            };
+            for item in &pair.local {
+                // Exactly as long as it is: `format!` would leave it with
+                // up to twice the room, for each change that is given back.
+                let mut full = String::with_capacity(path.len() + item.name().len());
+                full.push_str(&path);
+                full.push_str(item.name());
+                let path = full;
+                change_bytes = change_bytes
+                    .saturating_add(path.len() as u64)
+                    .saturating_add(item.entry_bytes());
+                if change_bytes > MAX_DIFF_BYTES {
+                    return Err(too_many_bytes(change_bytes));
+                }
+                match item {
+                    LocalChange::Added(entry) => changes.push(Change::Added {
+                        path,
+                        entry: entry.clone(),
+                    }),
+                    LocalChange::Removed(entry) => changes.push(Change::Removed {
+                        path,
+                        entry: entry.clone(),
+                    }),
+                    LocalChange::Changed(old_entry, new_entry) => changes.push(Change::Changed {
+                        path,
+                        old: old_entry.clone(),
+                        new: new_entry.clone(),
+                    }),
+                }
+                if changes.len() > most {
+                    return Err(too_many(most, changes.len()));
+                }
+            }
+            way.push((pair, 0, path.len()));
         }
-        for (name, old_child, new_child) in &pair.subfolders {
-            pending.push((
-                *old_child,
-                *new_child,
-                format!("{prefix}{name}/"),
-                depth + 1,
-            ));
+        let Some((pair, entered, length)) = way.last_mut() else {
+            break;
+        };
+        path.truncate(*length);
+        if let Some((name, old_child, new_child)) = pair.subfolders.get(*entered) {
+            *entered += 1;
+            path.push_str(name);
+            path.push('/');
+            next = Some((*old_child, *new_child));
+        } else {
+            way.pop();
         }
     }
     changes.sort_by(|left, right| left.path().cmp(right.path()));

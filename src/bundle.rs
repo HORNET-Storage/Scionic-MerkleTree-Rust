@@ -89,11 +89,13 @@ pub(crate) const fn min_frame_len(alg: HashAlg, kind_tag: u8) -> Option<usize> {
     }
 }
 
-pub(crate) const fn max_frame_len(alg: HashAlg, kind_tag: u8) -> Option<usize> {
+/// No list of a tree is longer than its record says that all of its lists are
+/// together, so a longer one is refused before its bytes are read.
+pub(crate) const fn max_frame_len(alg: HashAlg, kind_tag: u8, list_bytes: u64) -> Option<u64> {
     match kind_tag {
-        FRAME_RECORD => Some(alg.max_record_bytes()),
-        FRAME_CHUNK => Some(MAX_CHUNK_BYTES + 1),
-        FRAME_FILE_LIST | FRAME_FOLDER_LIST => None,
+        FRAME_RECORD => Some(alg.max_record_bytes() as u64),
+        FRAME_CHUNK => Some(MAX_CHUNK_BYTES as u64 + 1),
+        FRAME_FILE_LIST | FRAME_FOLDER_LIST => Some(list_bytes.saturating_add(1)),
         _ => None,
     }
 }
@@ -232,6 +234,7 @@ pub struct BundleStore<R = File> {
     root: Root,
     alg: HashAlg,
     record_frame_len: u32,
+    list_bytes: u64,
     frames_end: u64,
     index_offset: u64,
     entry_count: u64,
@@ -261,6 +264,7 @@ struct ValidatedHeader {
     root: Root,
     alg: HashAlg,
     record_frame_len: u32,
+    list_bytes: u64,
     frames_end: u64,
     index_offset: u64,
     entry_count: u64,
@@ -405,6 +409,7 @@ fn validate_bundle_header<R: Read + Seek>(reader: &mut R) -> Result<ValidatedHea
         root,
         alg,
         record_frame_len: len0,
+        list_bytes: record.totals().list_bytes,
         frames_end,
         index_offset,
         entry_count,
@@ -434,6 +439,7 @@ impl<R: Read + Seek + Send> BundleStore<R> {
             root: meta.root,
             alg: meta.alg,
             record_frame_len: meta.record_frame_len,
+            list_bytes: meta.list_bytes,
             frames_end: meta.frames_end,
             index_offset: meta.index_offset,
             entry_count: meta.entry_count,
@@ -516,6 +522,17 @@ impl<R: Read + Seek + Send> BundleStore<R> {
         })
     }
 
+    fn check_entry(&self, tag: u8, frame_offset: u64, frame_len: u32) -> Result<()> {
+        validate_frame_bounds(
+            self.alg,
+            self.frames_end,
+            self.list_bytes,
+            tag,
+            frame_offset,
+            frame_len,
+        )
+    }
+
     fn search_block(
         &self,
         block_idx: u64,
@@ -535,7 +552,7 @@ impl<R: Read + Seek + Send> BundleStore<R> {
         match compare_entry_key(f_tag, f_digest, target_tag, target_digest) {
             Ordering::Greater => return Ok(BlockSearch::Before(blk_start)),
             Ordering::Equal => {
-                validate_frame_bounds(self.alg, self.frames_end, f_tag, f_off, f_len)?;
+                self.check_entry(f_tag, f_off, f_len)?;
                 return Ok(BlockSearch::Found(f_off, f_len));
             }
             Ordering::Less => {}
@@ -549,7 +566,7 @@ impl<R: Read + Seek + Send> BundleStore<R> {
         match compare_entry_key(l_tag, l_digest, target_tag, target_digest) {
             Ordering::Less => return Ok(BlockSearch::After(blk_end)),
             Ordering::Equal => {
-                validate_frame_bounds(self.alg, self.frames_end, l_tag, l_off, l_len)?;
+                self.check_entry(l_tag, l_off, l_len)?;
                 return Ok(BlockSearch::Found(l_off, l_len));
             }
             Ordering::Greater => {}
@@ -566,7 +583,7 @@ impl<R: Read + Seek + Send> BundleStore<R> {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
                 Ordering::Equal => {
-                    validate_frame_bounds(self.alg, self.frames_end, e_tag, e_off, e_len)?;
+                    self.check_entry(e_tag, e_off, e_len)?;
                     return Ok(BlockSearch::Found(e_off, e_len));
                 }
             }
@@ -678,14 +695,11 @@ impl<R: Read + Seek + Send> BundleStore<R> {
                 requested: u64::from(frame_len) + 4,
             })?;
         buf.clear();
-        let more = total.saturating_sub(buf.capacity());
-        if more > 0 {
-            buf.try_reserve_exact(more)
-                .map_err(|_| Error::AllocationFailed {
-                    resource: "a bundle frame",
-                    requested: total as u64,
-                })?;
-        }
+        buf.try_reserve_exact(total)
+            .map_err(|_| Error::AllocationFailed {
+                resource: "a bundle frame",
+                requested: total as u64,
+            })?;
         buf.resize(total, 0);
         self.backend
             .read_exact_at(frame_offset, buf, "read a bundle frame")?;
@@ -746,6 +760,7 @@ fn decode_index_entry(alg: HashAlg, raw: &[u8]) -> (u8, &[u8], u64, u32) {
 pub(crate) fn validate_frame_bounds(
     alg: HashAlg,
     frames_end: u64,
+    list_bytes: u64,
     tag: u8,
     frame_offset: u64,
     frame_len: u32,
@@ -756,8 +771,8 @@ pub(crate) fn validate_frame_bounds(
     if len_usize < min_len {
         return Err(invalid("a bundle index entry has an invalid frame length"));
     }
-    if let Some(max_len) = max_frame_len(alg, tag) {
-        if len_usize > max_len {
+    if let Some(max_len) = max_frame_len(alg, tag, list_bytes) {
+        if u64::from(frame_len) > max_len {
             return Err(invalid(
                 "a bundle index entry exceeds the maximum frame length",
             ));
